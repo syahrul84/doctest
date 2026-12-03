@@ -3,12 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 #[derive(Debug, Clone, Default)]
 pub struct Labels {
     pub by_lang: BTreeMap<String, BTreeMap<String, String>>,
-    hash: String,
 }
 
 const LOCALE_DIRS: [&str; 4] = ["locales", "locale", "lang", "i18n"];
@@ -71,23 +68,17 @@ impl Labels {
         }
         files.sort();
         let mut by_lang: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        let mut hasher = Sha256::new();
         for (lang, prefix, file) in files {
             let Ok(text) = std::fs::read_to_string(&file) else {
                 continue;
             };
-            hasher.update(file.to_string_lossy().as_bytes());
-            hasher.update(text.as_bytes());
             let map = by_lang.entry(lang).or_default();
             for (k, v) in parse_locale(&text) {
                 let key = if prefix.is_empty() { k } else { format!("{prefix}.{k}") };
                 map.insert(key, v);
             }
         }
-        Labels {
-            by_lang,
-            hash: crate::hash::hex(&hasher.finalize()),
-        }
+        Labels { by_lang }
     }
 
     /// Text for a dotted key. Falls back to the key without its leading segments, because apps often nest a flat
@@ -111,11 +102,6 @@ impl Labels {
         let map = self.by_lang.get(lang)?;
         let suffix = format!(".{key}");
         map.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v.as_str())
-    }
-
-    /// Changes whenever any locale file read changes.
-    pub fn files_hash(&self) -> &str {
-        &self.hash
     }
 }
 
@@ -414,10 +400,7 @@ mod tests {
             "en".to_string(),
             BTreeMap::from([("tenant".to_string(), "Tenant".to_string())]),
         );
-        let l = Labels {
-            by_lang,
-            hash: String::new(),
-        };
+        let l = Labels { by_lang };
         assert_eq!(l.text("en", "message.tenant"), Some("Tenant"));
     }
 
@@ -469,16 +452,6 @@ mod tests {
     #[test]
     fn unknown_key_none() {
         assert_eq!(shop().text("en", "message.nope"), None);
-    }
-
-    #[test]
-    fn hash_changes_with_content() {
-        let a = shop().files_hash().to_string();
-        let b = Labels::load(&[root().join("shop-web2")], &root().join("none"), &["en".into()])
-            .files_hash()
-            .to_string();
-        assert_ne!(a, b);
-        assert!(!a.is_empty());
     }
 
     #[test]

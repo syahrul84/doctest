@@ -6,6 +6,15 @@ Not released yet: being tested on real projects first.
 
 Fixes from the first long run on a real project:
 
+- Fixes from the next irems run: test names PHPUnit's printer cut at the terminal width no longer make passing rows
+  "did not run" (a `docker exec` run line gets `-e COLUMNS=250`, local runs COLUMNS, and a cut name still counts for
+  the one row it can be); `doctest login` counts a sign-in that only gives a stored token a new value, sees httpOnly
+  cookies, and accepts a session already stored when the sign-in page sends the window on; a locale change no longer
+  makes every guide stale or every page be read again (a page is read again only when the texts of its own i18n keys
+  changed; fingerprint v7, up-to-date guides carry over); validation rules are read from the class's helper methods
+  the action calls and from a `$rules` variable (`Validator::make($request->all(), $rules)`), never from the messages
+  argument, and an endpoint whose rules cannot be read leaves its invalid:/boundary: rows alone; write_test can remove
+  a method's only row and add its replacement in one call.
 - Speed: codemap's answers are kept between tool calls and between doctest processes while git sees no code change
   (facts 20 s → under a second, cases 4 s → 0.1 s on a 1,500-page app); each test file's coverage is read once until
   it changes. write_test takes `tests: [...]`: several targets written and run in ONE test run. `[tests] parallel =

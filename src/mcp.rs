@@ -1157,17 +1157,17 @@ fn module_facts(
         .into_iter()
         .filter(|x| source::slug(&x.module) == m)
         .collect();
-    let mut cache = crate::factcache::FactCache::load(cfg, labels.files_hash());
+    let mut cache = crate::factcache::FactCache::load(cfg);
     let mut list = Vec::new();
     let mut endpoints: BTreeMap<String, Value> = BTreeMap::new();
     let mut controller_files: BTreeSet<String> = BTreeSet::new();
     let mut permissions: BTreeSet<String> = BTreeSet::new();
     for page in &pages {
-        let f = match cache.get(cfg, &page.key).filter(|f| f.page == *page) {
+        let f = match cache.get(cfg, &page.key, labels).filter(|f| f.page == *page) {
             Some(f) => f,
             None => {
                 let f = fb.facts(page)?;
-                cache.put(cfg, &f);
+                cache.put(cfg, &f, labels);
                 f
             }
         };
@@ -1746,9 +1746,7 @@ fn write_doc(p: &mut Project, item: &str, markdown: &str) -> Result<String, Stri
         }
     }
     let fp = match (&facts, &page) {
-        (Some(f), Some(pg)) if src.fm.lang == cfg.primary_language() => {
-            Some((pg.key.clone(), fingerprint(f, labels.files_hash())))
-        }
+        (Some(f), Some(pg)) if src.fm.lang == cfg.primary_language() => Some((pg.key.clone(), fingerprint(f))),
         _ => None,
     };
     // the page's screenshots are complete in every language: its shots item is done too
@@ -2383,6 +2381,8 @@ struct PreparedTest {
     replace: bool,
     replace_php: Option<String>,
     removed_note: String,
+    /// Rows to take out before the new ones go in (the method stays, so new rows can replace them).
+    drop_first: Vec<String>,
     file: PathBuf,
     class: String,
     ns: String,
@@ -2475,7 +2475,13 @@ fn prepare_test(p: &mut Project, args: &Value) -> Result<Prepared, String> {
         .unwrap_or_default();
     let mut replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
     let mut removed_note = String::new();
-    if !remove.is_empty() {
+    // rows to remove AND rows (or a body) to write: removed in the same edit, keeping the method
+    let drop_first: Vec<String> = if !remove.is_empty() && (!t.rows.is_empty() || replace) {
+        remove.clone()
+    } else {
+        Vec::new()
+    };
+    if !remove.is_empty() && drop_first.is_empty() {
         // removing needs no live route (it may be gone): the ledger knows the file of doctest's own rows
         let ledger = crate::ledger::scan(&cfg, &[]);
         let file = ledger
@@ -2516,7 +2522,27 @@ fn prepare_test(p: &mut Project, args: &Value) -> Result<Prepared, String> {
     }
     let (action, _, _) = target_info(p, &target)?;
     let ledger = coverage_ledger(&cfg, &target);
-    let (file, class, ns) = testwrite::target_file(&cfg, &target, &action);
+    let (mut file, mut class, mut ns) = testwrite::target_file(&cfg, &target, &action);
+    if !drop_first.is_empty() {
+        // the rows being replaced live where doctest wrote them (perhaps an older, other test file): edit that file
+        if let Some(c) = crate::ledger::scan(&cfg, &[]).iter().find(|c| {
+            c.source == CoverSource::Doctest && c.target == target && c.test.ends_with(&format!("::{}", t.method))
+        }) {
+            file = cfg.backend.join(&c.file);
+            class = c.test.split("::").next().unwrap_or_default().to_string();
+            ns = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| {
+                    text.lines().find_map(|l| {
+                        l.strip_prefix("namespace ")
+                            .map(|n| n.trim_end_matches(';').trim().to_string())
+                    })
+                })
+                .unwrap_or(ns);
+        } else {
+            return Err(format!("no doctest rows of {} for {target} to remove", t.method));
+        }
+    }
     let own = format!("{class}::{}", t.method);
     // a case covered by this same doctest method is a row moving between its providers (bug note added or taken
     // away), or a duplicate the insert refuses with its own message
@@ -2549,6 +2575,7 @@ fn prepare_test(p: &mut Project, args: &Value) -> Result<Prepared, String> {
         replace,
         replace_php,
         removed_note,
+        drop_first,
         file,
         class,
         ns,
@@ -2617,6 +2644,9 @@ fn write_run(cfg: &Config, run: Vec<(usize, PreparedTest)>) -> Vec<(usize, Strin
     for (idx, mut x) in run {
         let before = std::fs::read_to_string(&x.file).ok();
         let edit = || -> Result<(), String> {
+            if !x.drop_first.is_empty() {
+                testwrite::drop_rows_unlocked(&x.file, &x.t.method, &x.drop_first)?;
+            }
             if let Some(php) = x.replace_php.as_deref() {
                 testwrite::replace_method_unlocked(&x.file, &x.t.method, php)?;
             }
@@ -2738,9 +2768,9 @@ fn write_run(cfg: &Config, run: Vec<(usize, PreparedTest)>) -> Vec<(usize, Strin
         // every row is judged by its own data set: passed, failed, or not run at all
         let status = |case: &str| -> Option<bool> {
             if bug_rows.iter().any(|b| b == case) {
-                res.row(&bugs_method, case)
+                res.row_in(&bugs_method, case, &bug_rows)
             } else {
-                res.row(&t.method, case)
+                res.row_in(&t.method, case, &main_rows)
             }
         };
         let ran_any = main_rows.iter().chain(&bug_rows).any(|c| status(c).is_some());
@@ -3423,6 +3453,41 @@ mod tests {
         );
         assert!(!php.contains("state:closed"), "{php}");
         assert!(State::load(&cfg).queue.is_empty());
+    }
+
+    #[test]
+    fn write_test_replaces_a_methods_only_row_in_one_call() {
+        let (_d, cfg) = project();
+        let fake = cfg.backend.join("fake.txt");
+        std::fs::write(&fake, "  ✓ store with data set \"forbidden\"\n  Tests: 1 passed\n").unwrap();
+        let toml = std::fs::read_to_string(cfg.root.join(".doctest.toml")).unwrap()
+            + "[tests]\nrun = \"cat fake.txt # {filter}\"\n";
+        std::fs::write(cfg.root.join(".doctest.toml"), toml).unwrap();
+        let mut s = server();
+        let (text, err) = call(
+            &mut s,
+            "write_test",
+            json!({"project": cfg.root, "target": "POST api/orders/{order}", "method": "test_store", "method_php": "public function test_store(int $s): void {}", "rows": [{"case": "forbidden", "args_php": "403"}]}),
+        );
+        assert!(!err, "{text}");
+        // the only row goes and a new one takes its place, in one call and without method_php
+        std::fs::write(&fake, "  ✓ store with data set \"state:paid\"\n  Tests: 1 passed\n").unwrap();
+        let (text, err) = call(
+            &mut s,
+            "write_test",
+            json!({"project": cfg.root, "target": "POST api/orders/{order}", "method": "test_store", "remove": ["forbidden"], "rows": [{"case": "state:paid", "args_php": "200"}]}),
+        );
+        assert!(!err, "{text}");
+        let php = std::fs::read_to_string(
+            cfg.backend
+                .join("tests/Feature/Http/Controllers/OrderControllerTest.php"),
+        )
+        .unwrap();
+        assert!(
+            php.contains("public function test_store(") && php.contains("'state:paid' => [200]"),
+            "{php}"
+        );
+        assert!(!php.contains("'forbidden'"), "{php}");
     }
 
     #[test]

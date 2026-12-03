@@ -72,6 +72,10 @@ pub struct PageFacts {
     /// out: the evidence that a button is on screen. Empty when unknown (then labels and literals count).
     #[serde(default)]
     pub screen_texts: Vec<String>,
+    /// The i18n keys the page's texts were looked up by: a locale change re-reads only the pages whose keys' texts
+    /// changed. Not part of the fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +113,8 @@ pub struct FactBuilder<'a> {
     module_names: HashMap<String, String>,
     /// The running app's routes, once read.
     live: Option<Option<Vec<Value>>>,
+    /// i18n keys looked up while building the current page's facts.
+    seen_keys: std::cell::RefCell<BTreeSet<String>>,
 }
 
 impl<'a> FactBuilder<'a> {
@@ -148,7 +154,18 @@ impl<'a> FactBuilder<'a> {
             page_components: HashMap::new(),
             module_names: HashMap::new(),
             live: None,
+            seen_keys: Default::default(),
         }
+    }
+
+    /// A label's text in `lang`, remembering the key for the page being read.
+    fn label_text(&self, lang: &str, key: &str) -> Option<&str> {
+        self.seen_keys.borrow_mut().insert(key.to_string());
+        self.labels.text(lang, key)
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen_keys.borrow().iter().cloned().collect()
     }
 
     /// The running app's routes (see `shots::live_routes`), kept in a cache until a route file changes; None when
@@ -417,6 +434,7 @@ impl<'a> FactBuilder<'a> {
     }
 
     pub fn facts(&mut self, page: &Page) -> Result<PageFacts, String> {
+        self.seen_keys.borrow_mut().clear();
         match page.stack.as_str() {
             "filament" => return Ok(self.filament_facts(page)),
             "blade" => return self.blade_facts(page),
@@ -473,7 +491,7 @@ impl<'a> FactBuilder<'a> {
             // argument): their texts can be on screen even when codemap does not see a t() call for them
             for key in quoted_keys(&text) {
                 for (lang, set) in labels.iter_mut() {
-                    if let Some(t) = self.labels.text(lang, &key) {
+                    if let Some(t) = self.label_text(lang, &key) {
                         set.insert(t.trim().to_string());
                     }
                 }
@@ -525,7 +543,7 @@ impl<'a> FactBuilder<'a> {
             } else {
                 screen.extend(template_literals(&text));
                 for key in quoted_keys(template_part(&text)) {
-                    if let Some(t) = self.labels.text(self.cfg.primary_language(), &key) {
+                    if let Some(t) = self.label_text(self.cfg.primary_language(), &key) {
                         screen.insert(t.trim().to_string());
                     }
                 }
@@ -546,7 +564,7 @@ impl<'a> FactBuilder<'a> {
                 .filter_map(Value::as_str)
             {
                 for (lang, set) in labels.iter_mut() {
-                    if let Some(t) = self.labels.text(lang, key) {
+                    if let Some(t) = self.label_text(lang, key) {
                         set.insert(t.trim().to_string());
                     }
                 }
@@ -906,6 +924,7 @@ impl<'a> FactBuilder<'a> {
                 .collect(),
             endpoints,
             menu_titles,
+            label_keys: self.seen(),
         })
     }
 
@@ -985,6 +1004,7 @@ impl<'a> FactBuilder<'a> {
             endpoints: Vec::new(),
             menu_titles: vec![headline(&page.module)],
             screen_texts: Vec::new(),
+            label_keys: Vec::new(),
         }
     }
 
@@ -1011,7 +1031,7 @@ impl<'a> FactBuilder<'a> {
             literals.extend(template_literals(&text));
             for c in LANG.captures_iter(&text) {
                 for (lang, set) in labels.iter_mut() {
-                    if let Some(t) = self.labels.text(lang, &c[1]) {
+                    if let Some(t) = self.label_text(lang, &c[1]) {
                         set.insert(t.trim().to_string());
                     }
                 }
@@ -1047,6 +1067,7 @@ impl<'a> FactBuilder<'a> {
             endpoints,
             menu_titles: Vec::new(),
             screen_texts: Vec::new(),
+            label_keys: self.seen(),
         })
     }
 
@@ -1076,6 +1097,27 @@ impl<'a> FactBuilder<'a> {
                     .into_iter()
                     .map(|m| self.message_text(&m))
                     .collect();
+                // validation in the class's own helpers the action calls (`$this->getValidator($request)`,
+                // `$this->validateFilters()`), two levels deep
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut todo: Vec<(String, usize)> = helper_calls(&src).into_iter().map(|h| (h, 1)).collect();
+                while let Some((h, depth)) = todo.pop() {
+                    if h == m || !seen.insert(h.clone()) || seen.len() > 12 {
+                        continue;
+                    }
+                    let hs = self.call(
+                        BACKEND,
+                        "get_symbol",
+                        json!({"name": format!("{class}::{h}"), "detail": "full"}),
+                    )?;
+                    let Some(hsrc) = self.source_of(&hs) else { continue };
+                    for (k, v) in parse_rules(&hsrc) {
+                        e.rules.entry(k).or_insert(v);
+                    }
+                    if depth < 2 {
+                        todo.extend(helper_calls(&hsrc).into_iter().map(|x| (x, depth + 1)));
+                    }
+                }
             }
             let requests: Vec<String> = sym["meta"]["params"]
                 .as_array()
@@ -2684,16 +2726,94 @@ pub fn template_literals(vue: &str) -> Vec<String> {
     out
 }
 
-/// Validation rules in PHP source: the arrays passed to `validate(`, `Validator::make(` or returned by `rules()`.
+/// Methods of the same class a method calls (`$this->name(`, `self::name(`, `static::name(`).
+fn helper_calls(src: &str) -> Vec<String> {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\$this->|self::|static::)(\w+)\s*\(").unwrap());
+    let mut out: Vec<String> = Vec::new();
+    for c in CALL.captures_iter(src) {
+        let n = c[1].to_string();
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The text of a call's arguments: from `at` (just after the opening parenthesis) to its closing one.
+fn call_args(src: &str, at: usize) -> &str {
+    let mut depth = 1i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in src[at..].char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &src[at..at + i];
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    &src[at..]
+}
+
+/// Validation rules in PHP source: the arrays passed to `validate(`, `Validator::make(` (inline or through a variable
+/// assigned in the same method: `Validator::make($request->all(), $rules)`) or returned by `rules()`.
 pub fn parse_rules(src: &str) -> BTreeMap<String, Vec<String>> {
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(\w+)").unwrap());
     let mut out = BTreeMap::new();
     for anchor in ["validate(", "Validator::make(", "function rules("] {
         let mut from = 0;
         while let Some(i) = src[from..].find(anchor) {
             let at = from + i + anchor.len();
             from = at;
-            let Some(block) = next_array(src, at, if anchor == "function rules(" { 400 } else { 120 }) else {
-                continue;
+            let mut block = None;
+            if anchor != "function rules(" {
+                let args = call_args(src, at);
+                // the argument holding the rules: Validator::make($data, RULES, $messages),
+                // $this->validate($request, RULES, ...), $request->validate(RULES, $messages)
+                let parts = split_top(args, ',');
+                let first = parts.first().map(|p| p.trim()).unwrap_or_default();
+                let idx = if anchor == "Validator::make("
+                    || first.starts_with("$request")
+                    || first.starts_with("request()")
+                    || first == "$r"
+                    || first == "$req"
+                {
+                    1
+                } else {
+                    0
+                };
+                let arg = parts.get(idx).map(|p| p.trim().to_string()).unwrap_or_default();
+                if !arg.starts_with('[') {
+                    // the rules in a variable: its `$rules = [...]` in the same source
+                    if let Some(v) = VAR
+                        .captures(&arg)
+                        .filter(|c| c[0].len() == arg.len())
+                        .map(|c| c[1].to_string())
+                    {
+                        let assign = Regex::new(&format!(r"\${}\s*=\s*\[", regex::escape(&v))).unwrap();
+                        if let Some(m) = assign.find(src) {
+                            block = next_array(src, m.end() - 1, 2);
+                        }
+                    }
+                    if block.is_none() {
+                        continue;
+                    }
+                }
+            }
+            let block = match block {
+                Some(b) => b,
+                None => match next_array(src, at, if anchor == "function rules(" { 400 } else { 120 }) {
+                    Some(b) => b,
+                    None => continue,
+                },
             };
             for entry in split_top(&block, ',') {
                 let Some((k, v)) = split_arrow(&entry) else { continue };
@@ -2899,12 +3019,14 @@ fn walk_menu(node: &Node, module: &str, group: &str, out: &mut Vec<MenuEntry>) {
 /// Prefix of the current fingerprint format; fingerprints without it were made by an older doctest. Bump it whenever
 /// doctest reads pages differently (new kinds of screen text, better endpoint attribution), so guides that were up
 /// to date carry over instead of all turning stale.
-pub const FINGERPRINT_VERSION: &str = "v6:";
+pub const FINGERPRINT_VERSION: &str = "v7:";
 
 /// What a page's guide depends on: what the user sees (path, labels, literal texts, menu path) and what its actions
 /// do (endpoints with their rules, permissions and messages). doctest's own bookkeeping (code files, components,
 /// where an action is defined) is left out, so a doctest upgrade does not make every guide stale.
-pub fn fingerprint(f: &PageFacts, labels_hash: &str) -> String {
+/// What a guide depends on: the page's path, portal, label texts, literals, menu and endpoints. (The page's own
+/// label texts are in it; a change elsewhere in the locale files does not touch it.)
+pub fn fingerprint(f: &PageFacts) -> String {
     let mut labels = f.labels.clone();
     for v in labels.values_mut() {
         v.sort();
@@ -2937,10 +3059,7 @@ pub fn fingerprint(f: &PageFacts, labels_hash: &str) -> String {
         "endpoints": endpoints,
     })
     .to_string();
-    format!(
-        "{FINGERPRINT_VERSION}{}",
-        crate::hash::sha256(&format!("{text}\n{labels_hash}"))
-    )
+    format!("{FINGERPRINT_VERSION}{}", crate::hash::sha256(&text))
 }
 
 /// A guide checked with an older fingerprint format, up to date when it was last planned: it stays up to date.
@@ -3366,7 +3485,7 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
     #[test]
     fn fingerprint_ignores_bookkeeping() {
         let f = sample();
-        let fp = fingerprint(&f, "l");
+        let fp = fingerprint(&f);
         assert!(fp.starts_with(FINGERPRINT_VERSION));
         let mut g = f.clone();
         g.code_files.push("src/x.js".into());
@@ -3378,9 +3497,9 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
         if let Some(e) = g.endpoints.last_mut() {
             e.possible = !e.possible;
         }
-        assert_eq!(fingerprint(&g, "l"), fp, "internal fields changed the fingerprint");
+        assert_eq!(fingerprint(&g), fp, "internal fields changed the fingerprint");
         g.literals.push("New button".into());
-        assert_ne!(fingerprint(&g, "l"), fp);
+        assert_ne!(fingerprint(&g), fp);
         assert!(carries_over(Some("abc"), "abc"));
         assert!(!carries_over(Some("abc"), "def"));
         assert!(!carries_over(Some(&fp), &fp));
@@ -3668,6 +3787,27 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
     }
 
     #[test]
+    fn rules_in_a_variable_and_helpers_called() {
+        let src = "private function getValidator(Request $request)\n{\n    $rules = [\n        'from_date' => 'required|date',\n        'bank_id' => ['required', 'exists:banks,id'],\n    ];\n    return \\Validator::make($request->all(), $rules);\n}";
+        let r = parse_rules(src);
+        assert_eq!(r["from_date"], vec!["required", "date"]);
+        assert_eq!(r["bank_id"], vec!["required", "exists:banks,id"]);
+        // the messages array is not rules: only the rules argument is read
+        let with_messages = "$rules = $this->baseRules();\n$messages = ['amount.required' => 'Amount is required.'];\nValidator::make($request->all(), $rules, $messages);\n$request->validate($r2, $messages);";
+        assert!(
+            parse_rules(with_messages).is_empty(),
+            "{:?}",
+            parse_rules(with_messages)
+        );
+        let inline = "public function x() { request()->validate(['scope' => 'in:a,b']); }";
+        assert_eq!(parse_rules(inline)["scope"], vec!["in:a,b"]);
+        // a call with neither an array nor a known variable adds nothing (no stray array picked up later)
+        assert!(parse_rules("Validator::make($request->all(), $this->rules());\n$x = $y['a'];").is_empty());
+        let action = "public function store(Request $r) { $v = $this->getValidator($r); self::validateScope($r); static::log(); $this->repo->save(); }";
+        assert_eq!(helper_calls(action), vec!["getValidator", "validateScope", "log"]);
+    }
+
+    #[test]
     fn parse_rules_string_and_array_forms() {
         let src = "$v = Validator::make($request->all(), [\n 'name' => 'required|string',\n \"code\" => ['nullable', Rule::in(['a'])],\n]);";
         let r = parse_rules(src);
@@ -3706,13 +3846,20 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
             code_files: vec![],
             endpoints: vec![],
             menu_titles: vec![],
+            label_keys: vec![],
         }
     }
 
     #[test]
-    fn fingerprint_changes_with_label_file() {
+    fn fingerprint_follows_the_pages_own_label_texts_only() {
         let f = sample();
-        assert_ne!(fingerprint(&f, "h1"), fingerprint(&f, "h2"));
+        let mut g = sample();
+        g.labels.get_mut("en").unwrap().push("C".into());
+        assert_ne!(fingerprint(&f), fingerprint(&g));
+        // the keys looked up are bookkeeping, not what the guide shows
+        g = sample();
+        g.label_keys = vec!["orders.save".into()];
+        assert_eq!(fingerprint(&f), fingerprint(&g));
     }
 
     #[test]
@@ -3720,6 +3867,6 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
         let a = sample();
         let mut b = sample();
         b.labels.get_mut("en").unwrap().reverse();
-        assert_eq!(fingerprint(&a, "h"), fingerprint(&b, "h"));
+        assert_eq!(fingerprint(&a), fingerprint(&b));
     }
 }

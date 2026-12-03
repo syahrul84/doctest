@@ -110,7 +110,7 @@ pub fn run_only(
         let mut fb = FactBuilder::new(api, cfg, &labels);
         let pages = fb.pages()?;
         // facts once per page (every language's guide uses the same), kept between runs while the page's code is unchanged
-        let mut cache = crate::factcache::FactCache::load(cfg, labels.files_hash());
+        let mut cache = crate::factcache::FactCache::load(cfg);
         let mut by_page: std::collections::HashMap<String, crate::pages::PageFacts> = std::collections::HashMap::new();
         let started = std::time::Instant::now();
         for (n, s) in picked.iter().enumerate() {
@@ -134,11 +134,11 @@ pub fn run_only(
                         let f = match by_page.get(&key) {
                             Some(f) => f.clone(),
                             None => {
-                                let f = match cache.get(cfg, &key) {
+                                let f = match cache.get(cfg, &key, &labels) {
                                     Some(f) => f,
                                     None => {
                                         let f = fb.facts(page)?;
-                                        cache.put(cfg, &f);
+                                        cache.put(cfg, &f, &labels);
                                         f
                                     }
                                 };
@@ -147,7 +147,7 @@ pub fn run_only(
                             }
                         };
                         if s.fm.lang == cfg.primary_language() {
-                            let fp = fingerprint(&f, labels.files_hash());
+                            let fp = fingerprint(&f);
                             if state.pages.get(&key).and_then(|p| p.documented_fingerprint.as_deref())
                                 != Some(fp.as_str())
                             {

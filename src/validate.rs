@@ -388,6 +388,7 @@ mod tests {
             endpoints: vec![],
             menu_titles: vec!["Orders".into(), "New Order".into()],
             screen_texts: Vec::new(),
+            label_keys: vec![],
         }
     }
 

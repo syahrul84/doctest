@@ -1,6 +1,7 @@
 //! Page facts kept between runs, so `status`, `plan` and `claim` read only the pages whose code changed. A page's
 //! facts are reused while the files they came from (frontend components, backend controllers) are unchanged and
-//! nothing global changed (doctest's version, the locale files, the menu, the routes, .doctest.toml).
+//! nothing global changed (doctest's version, the menu, the routes, .doctest.toml), and the texts of the i18n keys the
+//! page used are the same (a locale change re-reads only the pages it touches).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -20,6 +21,20 @@ struct Stored {
 struct Entry {
     files: String,
     facts: PageFacts,
+    /// The texts, in every language, of the i18n keys the page used.
+    #[serde(default)]
+    labels: String,
+}
+
+/// The texts of a page's i18n keys in every language, as one hash.
+fn labels_key(cfg: &Config, facts: &PageFacts, labels: &crate::i18n::Labels) -> String {
+    let mut parts = Vec::new();
+    for lang in &cfg.languages {
+        for k in &facts.label_keys {
+            parts.push(format!("{lang}\u{1}{k}\u{1}{}", labels.text(lang, k).unwrap_or("")));
+        }
+    }
+    crate::hash::sha256(&parts.join("\n"))
 }
 
 pub struct FactCache {
@@ -54,10 +69,9 @@ fn sha2_digest(b: &[u8]) -> Vec<u8> {
 }
 
 /// Everything that changes every page's facts at once.
-fn global_key(cfg: &Config, labels_hash: &str) -> String {
+fn global_key(cfg: &Config) -> String {
     let mut parts = vec![
         crate::update::LONG_VERSION.to_string(),
-        labels_hash.to_string(),
         read(&cfg.root.join(crate::config::FILE)),
     ];
     if let Some(m) = &cfg.guide.modules_from {
@@ -78,9 +92,9 @@ fn global_key(cfg: &Config, labels_hash: &str) -> String {
 }
 
 impl FactCache {
-    pub fn load(cfg: &Config, labels_hash: &str) -> FactCache {
+    pub fn load(cfg: &Config) -> FactCache {
         let path = path_for(cfg);
-        let global = global_key(cfg, labels_hash);
+        let global = global_key(cfg);
         let stored: Stored = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -126,11 +140,11 @@ impl FactCache {
         crate::hash::sha256(&hashes.join("\n"))
     }
 
-    /// The stored facts of a page, if the files they came from are unchanged.
-    pub fn get(&mut self, cfg: &Config, key: &str) -> Option<PageFacts> {
+    /// The stored facts of a page, if the files they came from and the texts of its i18n keys are unchanged.
+    pub fn get(&mut self, cfg: &Config, key: &str, labels: &crate::i18n::Labels) -> Option<PageFacts> {
         let e = self.stored.pages.get(key)?.clone();
         let now = self.files_key(cfg, &e.facts);
-        if !now.is_empty() && now == e.files {
+        if !now.is_empty() && now == e.files && labels_key(cfg, &e.facts, labels) == e.labels {
             self.hits += 1;
             Some(e.facts)
         } else {
@@ -138,13 +152,14 @@ impl FactCache {
         }
     }
 
-    pub fn put(&mut self, cfg: &Config, facts: &PageFacts) {
+    pub fn put(&mut self, cfg: &Config, facts: &PageFacts, labels: &crate::i18n::Labels) {
         let files = self.files_key(cfg, facts);
         self.stored.pages.insert(
             facts.page.key.clone(),
             Entry {
                 files,
                 facts: facts.clone(),
+                labels: labels_key(cfg, facts, labels),
             },
         );
         self.changed = true;
@@ -184,19 +199,36 @@ mod tests {
         }))
         .unwrap();
         f.page.app = Config::repo_name(&cfg.backend);
-        let mut c = FactCache::load(&cfg, "labels");
-        assert!(c.get(&cfg, "orders").is_none());
-        c.put(&cfg, &f);
+        f.label_keys = vec!["orders.save".into()];
+        let locale = crate::config::Config::src_root(&cfg.frontends[0]).join("locales/en.json");
+        std::fs::create_dir_all(locale.parent().unwrap()).unwrap();
+        std::fs::write(&locale, r#"{"orders": {"save": "Save"}, "other": {"x": "X"}}"#).unwrap();
+        let labels = || crate::i18n::Labels::load(&cfg.frontends, &cfg.backend, &cfg.languages);
+        let mut c = FactCache::load(&cfg);
+        assert!(c.get(&cfg, "orders", &labels()).is_none());
+        c.put(&cfg, &f, &labels());
         c.save();
-        let mut c = FactCache::load(&cfg, "labels");
-        assert_eq!(c.get(&cfg, "orders").as_ref(), Some(&f));
+        let mut c = FactCache::load(&cfg);
+        assert_eq!(c.get(&cfg, "orders", &labels()).as_ref(), Some(&f));
+        // a locale change to a key the page does not use keeps its facts
+        std::fs::write(
+            &locale,
+            r#"{"orders": {"save": "Save"}, "other": {"x": "Y"}, "new": {"k": "K"}}"#,
+        )
+        .unwrap();
+        assert!(
+            c.get(&cfg, "orders", &labels()).is_some(),
+            "an unrelated locale change keeps the page"
+        );
+        // a change to one of its own keys reads it again
+        std::fs::write(&locale, r#"{"orders": {"save": "Store"}}"#).unwrap();
+        assert!(c.get(&cfg, "orders", &labels()).is_none(), "its own label changed");
+        std::fs::write(&locale, r#"{"orders": {"save": "Save"}}"#).unwrap();
         std::fs::write(&file, "<template>b</template>").unwrap();
-        let mut c = FactCache::load(&cfg, "labels");
-        assert!(c.get(&cfg, "orders").is_none(), "a changed file reads the page again");
-        // new locale files change every page
-        let mut c = FactCache::load(&cfg, "other labels");
-        assert!(c.get(&cfg, "orders").is_none());
-        c.put(&cfg, &f);
-        assert!(c.get(&cfg, "orders").is_some());
+        let mut c = FactCache::load(&cfg);
+        assert!(
+            c.get(&cfg, "orders", &labels()).is_none(),
+            "a changed file reads the page again"
+        );
     }
 }

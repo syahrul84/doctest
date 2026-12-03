@@ -400,10 +400,10 @@ pub fn plan_parallel(
         }
     }
     // pages whose code is unchanged since they were last read keep their facts
-    let mut cache = crate::factcache::FactCache::load(cfg, labels.files_hash());
+    let mut cache = crate::factcache::FactCache::load(cfg);
     let cached: Vec<Option<PageFacts>> = candidates
         .iter()
-        .map(|p| cache.get(cfg, &p.key).filter(|f| f.page == **p))
+        .map(|p| cache.get(cfg, &p.key, &labels).filter(|f| f.page == **p))
         .collect();
     let to_read: Vec<&Page> = candidates
         .iter()
@@ -437,7 +437,7 @@ pub fn plan_parallel(
             None => {
                 let r = read.next().expect("one read per uncached page");
                 if let Ok(f) = &r {
-                    cache.put(cfg, f);
+                    cache.put(cfg, f, &labels);
                 }
                 r
             }
@@ -447,7 +447,7 @@ pub fn plan_parallel(
     plan.cached_pages = cache.hits;
     for (page, facts) in candidates.iter().zip(computed) {
         let facts = facts?;
-        let fp = fingerprint(&facts, labels.files_hash());
+        let fp = fingerprint(&facts);
         let entry = state.pages.entry(page.key.clone()).or_default();
         if crate::pages::carries_over(entry.documented_fingerprint.as_deref(), &entry.fingerprint) {
             entry.documented_fingerprint = Some(fp.clone());
@@ -802,7 +802,8 @@ pub fn plan_parallel(
     // invalid:/boundary: cases are unknown, not absent
     let rules_read: BTreeSet<String> = endpoint_list
         .iter()
-        .filter(|e| e.at.is_some())
+        // no rules found may mean rules doctest cannot read (built elsewhere): then unknown, not absent
+        .filter(|e| e.at.is_some() && !e.rules.is_empty())
         .map(cases::endpoint_target)
         .collect();
     let ledger = crate::ledger::scan(cfg, &endpoint_list);
@@ -1328,6 +1329,28 @@ pub(crate) mod tests {
             .find(|i| i.id == "guide:en:shop.orders.create")
             .unwrap_or_else(|| panic!("{:?}", ids(&p)));
         assert!(g.reason.contains("changed"), "{}", g.reason);
+    }
+
+    #[test]
+    fn a_new_locale_key_does_not_make_every_guide_stale() {
+        let (_d, cfg) = project();
+        let mut st = State::default();
+        document(&cfg, &mut st);
+        st.last_commit = commits(&cfg).unwrap();
+        // a branch adds a module: new keys in the locale file, none of them used by the documented page
+        let en = cfg.frontends[0].join("src/i18n/locales/en.json");
+        let t = std::fs::read_to_string(&en).unwrap().replace(
+            "\"orders\": \"Orders\"",
+            "\"orders\": \"Orders\", \"newModuleTitle\": \"Leases\"",
+        );
+        std::fs::write(&en, t).unwrap();
+        let p = plan(&cfg, &mut api(), &mut st, &Scope::Changes { since: None }).unwrap();
+        assert!(
+            !ids(&p).iter().any(|i| i.starts_with("guide:")),
+            "only a new, unused key: {:?}",
+            ids(&p)
+        );
+        assert!(p.cached_pages > 0, "the pages' facts came from the cache");
     }
 
     #[test]

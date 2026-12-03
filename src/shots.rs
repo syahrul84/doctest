@@ -467,14 +467,24 @@ pub fn login(cfg: &Config, user: &str, headless: bool, driver: &dyn Fn(&Tab)) ->
     tab.navigate_to(&start)
         .and_then(|t| t.wait_until_navigated())
         .map_err(|e| format!("cannot open {start}: {e}"))?;
-    // what the browser keeps for this site before anyone signs in: a sign-in adds a token or a cookie
-    const STORED: &str = "(function(){try{return JSON.stringify([Object.keys(localStorage).sort().join('|'), Object.keys(sessionStorage).sort().join('|'), document.cookie.split(';').map(function(c){return c.split('=')[0].trim()}).sort().join('|')])}catch(e){return ''}})()";
+    // what the browser keeps for this site before anyone signs in: a sign-in adds a token or a cookie, or gives a
+    // token key left from an earlier session a new value. Values count only for keys named like a sign-in (other
+    // values, and cookie values Laravel re-encrypts on every answer, change without one).
+    const STORED: &str = "(function(){try{var a=/token|auth|jwt|session|user|access|login/i;function s(st){return Object.keys(st).sort().map(function(k){return a.test(k)?k+'='+st.getItem(k):k}).join('|')}return JSON.stringify([s(localStorage),s(sessionStorage)])}catch(e){return ''}})()";
     let stored = |tab: &Tab| -> String {
-        tab.evaluate(STORED, false)
+        let storage = tab
+            .evaluate(STORED, false)
             .ok()
             .and_then(|v| v.value)
             .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // every cookie name, httpOnly session cookies too (the page's script cannot see those)
+        let mut cookies: Vec<String> = tab
+            .get_cookies()
+            .map(|cs| cs.into_iter().map(|c| c.name).collect())
+            .unwrap_or_default();
+        cookies.sort();
+        format!("{storage}#{}", cookies.join("|"))
     };
     settle(&tab, Duration::from_secs(5));
     let before = stored(&tab);
@@ -506,7 +516,16 @@ pub fn login(cfg: &Config, user: &str, headless: bool, driver: &dyn Fn(&Tab)) ->
         if away >= 3 {
             // left the sign-in page: signed in only if the app stored something for the session
             let now = stored(&tab);
-            if !now.is_empty() && now != before {
+            if now.len() > 1 && now != before {
+                signed = true;
+                break;
+            }
+            // already signed in: the sign-in page sent the window on and a sign-in token is stored; it counts once
+            // the window has stayed away from every sign-in page for a while
+            let has_token = now
+                .split(['|', '"', '#'])
+                .any(|part| part.split_once('=').is_some_and(|(_, v)| !v.trim().is_empty()));
+            if away >= 20 && has_token {
                 signed = true;
                 break;
             }
@@ -1765,6 +1784,14 @@ pub(crate) mod tests {
             sh.page_text().unwrap().contains("handmade"),
             "the saved session (local storage) is reused"
         );
+        drop(sh);
+        // signing in again: the token key is already there and only gets a new value
+        login(&cfg, "default", false, &|tab: &Tab| {
+            tab.wait_for_element("[name=username]").unwrap().click().unwrap();
+            tab.type_str("again").unwrap();
+            tab.wait_for_element("button[type=submit]").unwrap().click().unwrap();
+        })
+        .expect("a second sign-in that only changes the token's value counts");
     }
 
     #[test]

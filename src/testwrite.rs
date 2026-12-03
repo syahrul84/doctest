@@ -500,6 +500,18 @@ fn settle_method(mut text: String, m: &str) -> String {
     tidy.replace(&text, format!("{START}\n$1")).into_owned()
 }
 
+/// Takes rows out of `method`'s providers but keeps the method, for rows that replace them in the same call.
+pub fn drop_rows_unlocked(file: &Path, method: &str, cases: &[String]) -> Result<(), String> {
+    let mut text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    if function_span(&text, &format!("cases_{method}")).is_none() {
+        return Err(format!("{method} has no doctest rows in {}", file.display()));
+    }
+    for p in [format!("cases_{method}"), format!("bugs_{method}")] {
+        text = drop_rows(&text, &p, cases);
+    }
+    write_atomic(file, &text)
+}
+
 /// Doctest methods left by older versions with an empty main data provider (PHPUnit reports an empty data set as
 /// an error on every run, filtered or not): made helpers of their bug test, or removed when they have no rows at
 /// all. Returns `file: method` of each one repaired.
@@ -941,6 +953,39 @@ impl RunResult {
         }
     }
 
+    /// `row`, also for names PHPUnit's printer cut at the terminal width (`… with data set "invalid:appoin…`): a cut
+    /// name counts for the one row of `all` it can be the start of.
+    pub fn row_in(&self, method: &str, case: &str, all: &[String]) -> Option<bool> {
+        if let Some(r) = self.row(method, case) {
+            return Some(r);
+        }
+        let key = |s: &str| {
+            let s = s.to_lowercase().replace('_', " ");
+            let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            s.strip_prefix("test ").map(String::from).unwrap_or(s)
+        };
+        let full = |c: &str| key(&format!("{method} with data set \"{c}\""));
+        for (names, passed) in [
+            (self.failed.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), false),
+            (self.passed.iter().map(String::as_str).collect::<Vec<_>>(), true),
+        ] {
+            for n in names {
+                let Some(cut) = n.trim_end().strip_suffix('…') else {
+                    continue;
+                };
+                let p = key(cut);
+                if p.is_empty() {
+                    continue;
+                }
+                let hits: Vec<&String> = all.iter().filter(|c| full(c).starts_with(&p)).collect();
+                if hits.len() == 1 && hits[0] == case {
+                    return Some(passed);
+                }
+            }
+        }
+        None
+    }
+
     /// Why row `case` of `method` failed: the file:line and the first lines of PHPUnit's message (the entry with
     /// text when the run printed the name more than once).
     pub fn failure(&self, method: &str, case: &str) -> (Option<String>, String) {
@@ -1122,9 +1167,19 @@ pub fn run(cfg: &Config, filter: &str, slot: usize) -> Result<RunResult, String>
     run_in(cfg, &[], filter, slot)
 }
 
-/// The run line for a slot: `{slot}` is the slot number (1..N), for a database per parallel run.
+/// The run line for a slot: `{slot}` is the slot number (1..N), for a database per parallel run. A `docker exec`
+/// has no terminal, so PHPUnit's printer would cut test names at 80 columns: it gets a wide COLUMNS.
 fn run_line(cfg: &Config, slot: usize) -> String {
-    cfg.tests.run.replace("{slot}", &slot.to_string())
+    let mut line = cfg.tests.run.replace("{slot}", &slot.to_string());
+    if !line.contains("COLUMNS") {
+        for exec in ["docker exec ", "docker compose exec ", "docker-compose exec "] {
+            if let Some(i) = line.find(exec) {
+                line.insert_str(i + exec.len(), "-e COLUMNS=250 ");
+                break;
+            }
+        }
+    }
+    line
 }
 
 /// Runs only these test files (none: all) with `--filter`.
@@ -1140,6 +1195,7 @@ pub fn run_in(cfg: &Config, files: &[String], filter: &str, slot: usize) -> Resu
     let out = Command::new("sh")
         .arg("-c")
         .arg(&cmd)
+        .env("COLUMNS", "250")
         .current_dir(&cfg.backend)
         .output()
         .map_err(|e| format!("cannot run `{cmd}`: {e}"))?;
@@ -1167,6 +1223,7 @@ pub fn run_files(cfg: &Config, files: &[String], slot: usize) -> Result<RunResul
     let out = Command::new("sh")
         .arg("-c")
         .arg(&cmd)
+        .env("COLUMNS", "250")
         .current_dir(&cfg.backend)
         .output()
         .map_err(|e| format!("cannot run `{cmd}`: {e}"))?;
@@ -1733,5 +1790,40 @@ mod tests {
         );
         assert!(!php.contains("test_amend"), "{php}");
         assert!(repair_empty(&cfg).is_empty());
+    }
+
+    #[test]
+    fn names_cut_at_the_terminal_width_still_count() {
+        let out = "  ✓ store with data set \"ok\"   0.10s\n  ✓ store with data set \"invalid:appointment_co…   0.12s\n  ✓ store with data set \"invalid:ca…  0.11s\n";
+        let r = parse_output(out);
+        let all: Vec<String> = [
+            "ok",
+            "invalid:appointment_code:required",
+            "invalid:card_no:required",
+            "invalid:card_no:max",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            r.row_in("test_store", "invalid:appointment_code:required", &all),
+            Some(true)
+        );
+        // the start fits two rows: neither is known
+        assert_eq!(r.row_in("test_store", "invalid:card_no:required", &all), None);
+        assert_eq!(r.row_in("test_store", "ok", &all), Some(true));
+    }
+
+    #[test]
+    fn docker_runs_get_a_wide_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = shop_config(d.path());
+        cfg.tests.run = "docker exec -u app shop php artisan test {filter}".into();
+        assert_eq!(
+            run_line(&cfg, 1),
+            "docker exec -e COLUMNS=250 -u app shop php artisan test {filter}"
+        );
+        cfg.tests.run = "docker exec -e COLUMNS=300 shop php artisan test {filter}".into();
+        assert_eq!(run_line(&cfg, 2), cfg.tests.run);
     }
 }
