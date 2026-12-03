@@ -6,6 +6,19 @@ Not released yet: being tested on real projects first.
 
 Fixes from the first long run on a real project:
 
+- facts gives a page only the calls it makes (fingerprint v8, up-to-date guides carry over): a shared screen that
+  builds its address from its props gets its own kind's route (`endpoints[role].forgot`, `` `/${kind}-permit/…` ``,
+  `taxEndpoint(kind)`; without a kind prop, the kind the page's key starts with), a function guarded for another role
+  (`if (props.role !== 'selfcare') return`) and names that are only imported no longer count as calls, an address
+  written in code matches only routes of its call's method and prefers routes with parameters in the same places
+  (`project/${id}` is not `project/business-hour`), a word against a parameter and a parameter against a word no
+  longer match (`…/jobsheet/{id}` is not `…/{ticketId}/comment`), and a contract field built by a helper
+  (`endpoint: unitChild('unit-owner')`) is read. Calls to `…/accept-quotation` and similar name their action (Accept,
+  Confirm, Complete, Close, Assign…) instead of Add.
+- cases and write_test use the test file that already holds the target's doctest rows, so replace and new rows work
+  when an older doctest wrote them into a same-named test class elsewhere.
+- Chrome that starts too slowly, or finds its profile locked by a crashed Chrome, is started again (3 tries, stale
+  locks cleared); a profile another open Chrome still uses is named in the error.
 - Guide site: inner pages a list page opens (no menu entry of their own, e.g. a lease-out's detail and variation) sit
   under that page: nested in the side menu and on the contents page in its chapter, and listed with links under
   "Pages inside this page" at the end of the parent's guide. Related guides names that are a guide's title become

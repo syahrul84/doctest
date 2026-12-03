@@ -389,6 +389,18 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// A shot that takes longer than this stops with the step it was on.
 const SHOT_LIMIT: Duration = Duration::from_secs(90);
 
+/// Is a running Chrome using this profile folder (`--user-data-dir=<dir>`)?
+fn profile_in_use(dir: &Path) -> bool {
+    let Ok(out) = std::process::Command::new("ps").args(["-axww", "-o", "command="]).output() else {
+        return false;
+    };
+    let want = format!("--user-data-dir={}", dir.display());
+    String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+        l.match_indices(&want)
+            .any(|(i, _)| l[i + want.len()..].chars().next().is_none_or(|c| c == ' ' || c == '"'))
+    })
+}
+
 fn launch(
     chrome: &Path,
     headless: bool,
@@ -396,22 +408,54 @@ fn launch(
     call_timeout: Duration,
 ) -> Result<(Browser, Arc<Tab>), String> {
     let owner = std::ffi::OsStr::new(OWNER_ARG.as_str());
-    // a port the system says is free; the Chrome library's own pick (8000-9000) can be the app's port
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .ok();
-    let opts = LaunchOptions::default_builder()
-        .path(Some(chrome.to_path_buf()))
-        .port(port)
-        .args(vec![owner])
-        .headless(headless)
-        .window_size(Some((1440, 900)))
-        .user_data_dir(profile.map(Path::to_path_buf))
-        .idle_browser_timeout(call_timeout)
-        .build()
-        .map_err(|e| format!("cannot start Chrome: {e}"))?;
-    let browser = Browser::new(opts).map_err(|e| format!("cannot start Chrome: {e}"))?;
+    // Chrome sometimes starts too slowly to hand over its address in time, or finds its profile locked by a Chrome
+    // that crashed: a stale lock is cleared and the start tried again (a fresh port each time)
+    let mut last = String::new();
+    let mut browser = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if let Some(dir) = profile {
+            // a Chrome that is still closing gets a moment; one that stays open holds the profile
+            if profile_in_use(dir) {
+                if attempt == 2 {
+                    return Err(format!(
+                        "cannot start Chrome: another Chrome window still uses doctest's profile {}; close it and try again",
+                        dir.display()
+                    ));
+                }
+                last = "the profile is in use".into();
+                continue;
+            }
+            for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+                let _ = std::fs::remove_file(dir.join(lock));
+            }
+        }
+        // a port the system says is free; the Chrome library's own pick (8000-9000) can be the app's port
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .ok();
+        let opts = LaunchOptions::default_builder()
+            .path(Some(chrome.to_path_buf()))
+            .port(port)
+            .args(vec![owner])
+            .headless(headless)
+            .window_size(Some((1440, 900)))
+            .user_data_dir(profile.map(Path::to_path_buf))
+            .idle_browser_timeout(call_timeout)
+            .build()
+            .map_err(|e| format!("cannot start Chrome: {e}"))?;
+        match Browser::new(opts) {
+            Ok(b) => {
+                browser = Some(b);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let browser = browser.ok_or_else(|| format!("cannot start Chrome (tried 3 times): {last}"))?;
     let tab = browser.new_tab().map_err(|e| format!("cannot open a tab: {e}"))?;
     tab.set_default_timeout(Duration::from_secs(20));
     Ok((browser, tab))

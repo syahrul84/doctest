@@ -2350,11 +2350,29 @@ fn coverage_ledger(cfg: &Config, target: &str) -> Vec<crate::state::Covered> {
     ledger
 }
 
+/// The test file, class and namespace that hold `target`'s doctest rows (of `method` when given), from the files.
+fn doctest_home(cfg: &Config, target: &str, method: Option<&str>) -> Option<(PathBuf, String, String)> {
+    let c = crate::ledger::scan(cfg, &[]).into_iter().find(|c| {
+        c.source == CoverSource::Doctest
+            && c.target == target
+            && method.is_none_or(|m| c.test.ends_with(&format!("::{m}")))
+    })?;
+    let file = cfg.backend.join(&c.file);
+    let class = c.test.split("::").next().unwrap_or_default().to_string();
+    let ns = std::fs::read_to_string(&file).ok().and_then(|text| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("namespace ").map(|n| n.trim_end_matches(';').trim().to_string()))
+    })?;
+    Some((file, class, ns))
+}
+
 fn cases_text(p: &mut Project, target: &str) -> Result<String, String> {
     let (action, expected, info) = target_info(p, target)?;
     let cfg = p.cfg.clone();
     let ledger = coverage_ledger(&cfg, target);
-    let (file, class, ns) = testwrite::target_file(&cfg, target, &action);
+    // where its doctest rows already are, else where new ones go
+    let (file, class, ns) =
+        doctest_home(&cfg, target, None).unwrap_or_else(|| testwrite::target_file(&cfg, target, &action));
     let list: Vec<Value> = expected
         .iter()
         .map(|c| {
@@ -2539,25 +2557,14 @@ fn prepare_test(p: &mut Project, args: &Value) -> Result<Prepared, String> {
     let (action, _, _) = target_info(p, &target)?;
     let ledger = coverage_ledger(&cfg, &target);
     let (mut file, mut class, mut ns) = testwrite::target_file(&cfg, &target, &action);
-    if !drop_first.is_empty() {
-        // the rows being replaced live where doctest wrote them (perhaps an older, other test file): edit that file
-        if let Some(c) = crate::ledger::scan(&cfg, &[]).iter().find(|c| {
-            c.source == CoverSource::Doctest && c.target == target && c.test.ends_with(&format!("::{}", t.method))
-        }) {
-            file = cfg.backend.join(&c.file);
-            class = c.test.split("::").next().unwrap_or_default().to_string();
-            ns = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|text| {
-                    text.lines().find_map(|l| {
-                        l.strip_prefix("namespace ")
-                            .map(|n| n.trim_end_matches(';').trim().to_string())
-                    })
-                })
-                .unwrap_or(ns);
-        } else {
+    // this target's doctest method lives where doctest wrote it (perhaps an older, other test file of the same short
+    // name): rows added, replaced or removed go to that file
+    match doctest_home(&cfg, &target, Some(&t.method)) {
+        Some((f, c, n)) => (file, class, ns) = (f, c, n),
+        None if !drop_first.is_empty() => {
             return Err(format!("no doctest rows of {} for {target} to remove", t.method));
         }
+        None => {}
     }
     let own = format!("{class}::{}", t.method);
     // a case covered by this same doctest method is a row moving between its providers (bug note added or taken

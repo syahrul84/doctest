@@ -644,12 +644,65 @@ impl<'a> FactBuilder<'a> {
         let mut wired_cache: HashMap<String, (BTreeSet<String>, BTreeSet<String>)> = HashMap::new();
         // the page's own code (its components and composables), to tell which functions of a shared module it calls
         // (branches for another kind left out: `props.kind === 'customer' ? customerApi.list() : …`)
+        // each file read with the props it gets: the route's, and the strings a parent passes it
+        // (`<RoleLogin role="contractor" />`)
+        let props_of = |f: &str| -> BTreeMap<String, String> {
+            let mut p = page.props.clone();
+            if let Some(s) = strings.get(f) {
+                p.extend(s.clone());
+            }
+            p
+        };
+        // import lines left out: naming a function there (`import { a, b }`) is not calling it
+        static IMPORT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"(?s)\bimport\s+(?:type\s+)?\{[^}]*\}\s*from\s*['"][^'"]+['"]"#).unwrap());
         let own_code: String = code_files
             .iter()
-            .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
-            .map(|t| prune_script(&t, &page.props))
+            .filter_map(|f| {
+                std::fs::read_to_string(dir.join(f))
+                    .ok()
+                    .map(|t| IMPORT.replace_all(&prune_script(&t, &props_of(f)), "").into_owned())
+            })
             .collect::<Vec<_>>()
             .join("\n");
+        // every prop value the page's parts get, for addresses a shared module builds from one (`endpoints[role]`)
+        let mut all_props: BTreeMap<String, String> = BTreeMap::new();
+        for s in strings.values() {
+            all_props.extend(s.clone());
+        }
+        all_props.extend(page.props.clone());
+        // the kind this page is (tried last to first): the last word of its key, the kinds its own code passes to an
+        // API call (`downloadReport('asset-fsr', …)`), and its route's props (`{kind: "department"}`). Earlier key
+        // words (`asset` in admin.asset.report.x) name the module, not the kind.
+        let mut hints: Vec<String> = page
+            .key
+            .split(['.', '/'])
+            .rfind(|w| !w.is_empty() && !GENERIC_KEY_WORDS.contains(w))
+            .map(|w| vec![w.to_string()])
+            .unwrap_or_default();
+        for k in call_kinds(&own_code) {
+            if !hints.contains(&k) {
+                hints.push(k);
+            }
+        }
+        for v in page.props.values() {
+            if !v.is_empty() && !v.contains(' ') && !hints.contains(v) {
+                hints.push(v.clone());
+            }
+        }
+        // a key word that names its kind first (`gst-return-form`): that first part, tried after everything else
+        // (a route whose props come from a function gives none)
+        if let Some(first) = hints.first().and_then(|h| h.split_once('-')).map(|(a, _)| a.to_string())
+            && !hints.contains(&first)
+        {
+            hints.insert(0, first);
+        }
+        // kinds to try for an address built from a kind the page's props do not name
+        let kind_guesses: Vec<String> = if KIND_NAMES.iter().any(|k| all_props.contains_key(*k)) {
+            Vec::new()
+        } else {
+            hints.iter().rev().cloned().collect()
+        };
         let scan_files_list: Vec<String> = imported.keys().cloned().collect();
         let imported_names = imported.clone();
         let scan: Vec<(String, Option<BTreeSet<String>>)> = code_files
@@ -722,6 +775,41 @@ impl<'a> FactBuilder<'a> {
                     continue;
                 };
                 let method = methods.split('|').next().unwrap_or_default().to_string();
+                // an address built from the page's props (`` `/${kind}-permit/scan/${t}` ``, `endpoints[role].forgot`):
+                // codemap matched it to one of the kinds; this page's kind decides which route it is
+                let mut uri = uri.to_string();
+                // the props decide; without a kind prop, the kinds the page's key suggests are tried, and one that
+                // gives no route leaves codemap's answer as it was
+                let (paths, sure) = match prop_url(&call_lines, &file_text, &all_props) {
+                    Some(p) => (vec![p], true),
+                    None => (
+                        kind_guesses
+                            .iter()
+                            .filter_map(|k| {
+                                let p: BTreeMap<String, String> =
+                                    KIND_NAMES.iter().map(|n| (n.to_string(), k.clone())).collect();
+                                prop_url(&call_lines, &file_text, &p)
+                            })
+                            .collect(),
+                        false,
+                    ),
+                };
+                if !paths.is_empty() && !paths.iter().any(|p| same_route(p, &uri)) {
+                    let routes = self.all_routes()?;
+                    let found = paths.iter().find_map(|path| {
+                        routes
+                            .keys()
+                            .filter(|(m, u)| *m == method && same_route(path, u))
+                            .map(|(_, u)| u.clone())
+                            .min()
+                    });
+                    match found {
+                        Some(u) => uri = u,
+                        None if sure => continue,
+                        None => {}
+                    }
+                }
+                let uri = uri.as_str();
                 // a composable function this page never uses (`signOff`, wired only in another kind's dialog): its
                 // calls are not this page's
                 if !f.ends_with(".vue")
@@ -756,32 +844,15 @@ impl<'a> FactBuilder<'a> {
         // its kind from the page key: `'department': {...}`) gives the base paths; the page's own files are read
         // whole. Template paths that start with a field of that object (`${c.endpoint}/…`) are joined to its value.
         // These calls are possible, not certain.
-        // the kind this page is (tried last to first): the last word of its key, the kinds its own code passes to an
-        // API call (`downloadReport('asset-fsr', …)`), and its route's props (`{kind: "department"}`). Earlier key
-        // words (`asset` in admin.asset.report.x) name the module, not the kind.
-        let mut hints: Vec<String> = page
-            .key
-            .split(['.', '/'])
-            .rfind(|w| !w.is_empty() && !GENERIC_KEY_WORDS.contains(w))
-            .map(|w| vec![w.to_string()])
-            .unwrap_or_default();
-        for k in call_kinds(&own_code) {
-            if !hints.contains(&k) {
-                hints.push(k);
-            }
-        }
-        for v in page.props.values() {
-            if !v.is_empty() && !v.contains(' ') && !hints.contains(v) {
-                hints.push(v.clone());
-            }
-        }
         let texts: Vec<(String, String)> = code_files
             .iter()
             .chain(scan_files_list.iter())
             .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok().map(|t| (f.clone(), t)))
             .collect();
         let mut fields: BTreeMap<String, String> = BTreeMap::new();
-        let mut candidates: Vec<String> = Vec::new();
+        // (method when the address is an HTTP call's argument, address)
+        let mut candidates: Vec<(Option<String>, String)> = Vec::new();
+        let any = |v: Vec<String>| v.into_iter().map(|p| (None, p)).collect::<Vec<_>>();
         let mut anchored_any = false;
         let mut kind_bases: Vec<String> = Vec::new();
         let mut sibling_bases: BTreeSet<String> = BTreeSet::new();
@@ -796,13 +867,13 @@ impl<'a> FactBuilder<'a> {
                 if !values.is_empty() {
                     anchored_any = true;
                     kind_bases.extend(values.iter().cloned());
-                    candidates.extend(values);
+                    candidates.extend(any(values));
                     break;
                 }
             }
             if let Some(region) = anchored {
                 anchored_any = true;
-                let own = path_fields(region);
+                let own = path_fields(region, text);
                 // the same fields of the other contracts in this file (`endpoint:` of the access-card contract)
                 for (name, value) in path_values_named(text, &own.keys().cloned().collect::<Vec<_>>()) {
                     if own.get(&name) != Some(&value) {
@@ -810,29 +881,39 @@ impl<'a> FactBuilder<'a> {
                     }
                 }
                 fields.extend(own);
-                candidates.extend(literal_paths(region, text, &hints));
+                candidates.extend(literal_calls(region, text, &hints));
             } else if certain_files.contains(f) {
-                candidates.extend(literal_paths(text, text, &hints));
+                candidates.extend(literal_calls(text, text, &hints));
             } else if let Some(Some(names)) = imported_names.get(f) {
                 // an API module the page imports functions from by name: the paths inside those functions
-                candidates.extend(literal_paths_in(text, names, &hints, &own_code));
+                candidates.extend(literal_calls_in(text, names, &hints, &own_code));
             }
         }
         if !fields.is_empty() || !kind_bases.is_empty() {
             for (_, text) in &texts {
-                candidates.extend(joined_paths(text, &fields));
-                candidates.extend(indexed_paths(text, &kind_bases));
+                candidates.extend(any(joined_paths(text, &fields)));
+                candidates.extend(any(indexed_paths(text, &kind_bases)));
             }
         }
         let mut literal_hits: Vec<(String, String)> = Vec::new();
         if !candidates.is_empty() {
             let routes = self.all_routes()?;
-            for lit in &candidates {
+            for (method, lit) in &candidates {
+                // a `.get('…')` call is only the GET route of that address
                 let mut hits: Vec<(String, String)> = routes
                     .keys()
-                    .filter(|(m, uri)| m != "HEAD" && path_matches(lit, uri))
+                    .filter(|(m, uri)| {
+                        m != "HEAD" && path_matches(lit, uri) && method.as_ref().is_none_or(|x| x == m)
+                    })
                     .cloned()
                     .collect();
+                // `project/${id}` is `project/{project}`, not `project/business-hour`: when some route has its
+                // parameters where the address has them, the others only matched a parameter to a fixed word
+                let aligned: Vec<(String, String)> =
+                    hits.iter().filter(|(_, uri)| params_align(lit, uri)).cloned().collect();
+                if !aligned.is_empty() {
+                    hits = aligned;
+                }
                 hits.sort();
                 literal_hits.extend(hits);
             }
@@ -850,7 +931,12 @@ impl<'a> FactBuilder<'a> {
                 let k = (e.method.clone(), e.uri.clone());
                 // an address under another kind's base (the longest base that fits decides)
                 let uri = e.uri.strip_prefix("api/").unwrap_or(&e.uri);
-                let under = |b: &&String| uri == b.as_str() || uri.starts_with(&format!("{b}/"));
+                // `{…}` parts of a base stand for any one part (`unit/{p}/unit-owner` covers `unit/{unitId}/unit-owner/…`)
+                let under = |b: &&String| {
+                    let (bs, us): (Vec<&str>, Vec<&str>) = (b.split('/').collect(), uri.split('/').collect());
+                    bs.len() <= us.len()
+                        && bs.iter().zip(&us).all(|(x, y)| x == y || x.starts_with('{') || y.starts_with('{'))
+                };
                 let other = sibling_bases.iter().filter(under).map(|b| b.len()).max().unwrap_or(0);
                 let mine = own_bases
                     .iter()
@@ -1195,9 +1281,20 @@ pub struct Action {
     pub possible: bool,
 }
 
-const NAMED_ACTIONS: [&str; 22] = [
+const NAMED_ACTIONS: [&str; 33] = [
     "approve",
     "reject",
+    "accept",
+    "decline",
+    "confirm",
+    "verify",
+    "acknowledge",
+    "complete",
+    "close",
+    "reopen",
+    "assign",
+    "award",
+    "withdraw",
     "submit",
     "import",
     "export",
@@ -1770,7 +1867,194 @@ pub fn prune_script(code: &str, props: &BTreeMap<String, String>) -> String {
         }
         out.replace_range(m.start()..end, "");
     }
+    // `if (props.role !== 'selfcare' || !token) return;` at the start of a function: for another role the function
+    // does nothing, so its body is not this page's code
+    static GUARD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"if\s*\(\s*(?:props\.)?(\w+)(?:\.value)?\s*!==?\s*'([\w-]+)'([^)&]*)\)\s*\{?\s*return\b").unwrap()
+    });
+    for _ in 0..100 {
+        let Some(c) = GUARD.captures_iter(&out).find(|c| {
+            props.get(&c[1]).is_some_and(|v| *v != c[2]) && (c[3].trim().is_empty() || c[3].trim_start().starts_with("||"))
+        }) else {
+            break;
+        };
+        let at = c.get(0).expect("match").start();
+        // the function's body: the innermost `{` still open before the guard
+        let mut depth = 0i32;
+        let mut open = None;
+        for (i, ch) in out[..at].char_indices().rev() {
+            match ch {
+                '}' => depth += 1,
+                '{' => {
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(open) = open else { break };
+        let mut depth = 0i32;
+        let mut end = out.len();
+        for (i, ch) in out[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.replace_range(open + 1..end, "");
+    }
     out
+}
+
+/// The address a call builds from the page's props: `` `/${kind}-permit/scan/${token}` `` with kind = unloading, or
+/// `endpoints[role].forgot` read from `const endpoints = { selfcare: { forgot: 'forgot-password' } }` in the file.
+/// None when no part of the address comes from a prop.
+pub fn prop_url(call_lines: &str, file: &str, props: &BTreeMap<String, String>) -> Option<String> {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\.(?:get|post|put|patch|delete|request)\s*(?:<[^>]*>)?\s*\(\s*").unwrap()
+    });
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}]*)\}").unwrap());
+    if props.is_empty() {
+        return None;
+    }
+    let m = CALL.find(call_lines)?;
+    let rest = &call_lines[m.end()..];
+    let mut used = false;
+    let path = if let Some(t) = rest.strip_prefix('`') {
+        let body = &t[..t.find('`')?];
+        VAR.replace_all(body, |v: &regex::Captures| {
+            let e = v[1].trim();
+            if let Some(val) = props.get(last_ident(e)) {
+                used = true;
+                return val.clone();
+            }
+            match map_lookup(e, file, props) {
+                Some(val) => {
+                    used = true;
+                    val
+                }
+                None => "{p}".to_string(),
+            }
+        })
+        .to_string()
+    } else if rest.starts_with(['\'', '"']) {
+        return None;
+    } else {
+        let end = rest.find([',', ')']).unwrap_or(rest.len());
+        let val = map_lookup(rest[..end].trim(), file, props)?;
+        used = true;
+        val
+    };
+    if !used {
+        return None;
+    }
+    let p = path.split('?').next().unwrap_or_default().trim_matches('/').to_string();
+    (!p.is_empty() && !p.starts_with('{')).then_some(p)
+}
+
+/// `endpoints[role].forgot` (or `endpoints[props.kind]`) with role a prop: the value in the file's map for it;
+/// `taxEndpoint(kind)` with `const taxEndpoint = (kind) => `…/${kind}-return-form``: that template with the prop.
+fn map_lookup(expr: &str, file: &str, props: &BTreeMap<String, String>) -> Option<String> {
+    static FN_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\w+)\s*\(\s*([\w.]+)\s*\)$").unwrap());
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}]*)\}").unwrap());
+    if let Some(c) = FN_CALL.captures(expr.trim()) {
+        let value = props.get(last_ident(&c[2]))?;
+        let def = Regex::new(&format!(
+            r"\b(?:const|let|var)\s+{}\s*=\s*\(\s*(\w+)[^)]*\)\s*(?::[^=]*)?=>\s*`([^`]*)`",
+            regex::escape(&c[1])
+        ))
+        .ok()?;
+        let d = def.captures(file)?;
+        let param = d[1].to_string();
+        return Some(
+            VAR.replace_all(&d[2], |v: &regex::Captures| {
+                if last_ident(&v[1]) == param {
+                    value.clone()
+                } else {
+                    "{p}".to_string()
+                }
+            })
+            .into_owned(),
+        );
+    }
+    static LOOKUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\w+)\s*\[\s*([\w.]+)\s*\]((?:\s*\??\.\s*\w+)*)$").unwrap());
+    let c = LOOKUP.captures(expr.trim())?;
+    let value = props.get(last_ident(&c[2]))?;
+    let decl = Regex::new(&format!(r"\b(?:const|let|var)\s+{}\b[^=]*=\s*\{{", regex::escape(&c[1]))).ok()?;
+    let start = decl.find(file)?.end() - 1;
+    let map = &file[start..start + block_len(&file[start..])?];
+    let fields: Vec<&str> = c[3].split('.').map(|s| s.trim().trim_end_matches('?')).filter(|s| !s.is_empty()).collect();
+    let mut region = map;
+    for (i, name) in std::iter::once(value.as_str()).chain(fields.iter().copied()).enumerate() {
+        let last = i == fields.len();
+        if !last && let Some(b) = keyed_block(region, name) {
+            region = b;
+            continue;
+        }
+        let re = Regex::new(&format!(
+            r#"(?:['"`]{k}['"`]|(?:^|[\s{{,]){k})\s*:\s*['"`]([^'"`\n]+)['"`]"#,
+            k = regex::escape(name)
+        ))
+        .ok()?;
+        return last.then(|| re.captures(region).map(|c| c[1].to_string())).flatten();
+    }
+    None
+}
+
+/// The length of the `{…}` block at the start of `text`.
+fn block_len(text: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Do the address and the route have their parameters in the same places (`a/{p}/b` and `a/{id}/b`)?
+pub fn params_align(lit: &str, uri: &str) -> bool {
+    let strip = |p: &str| -> Vec<bool> {
+        let p = p.trim_matches('/');
+        let p = p.strip_prefix("api/").unwrap_or(p);
+        p.split('/').map(|s| s.starts_with('{')).collect()
+    };
+    strip(lit) == strip(uri)
+}
+
+/// Is this frontend address this route? Like `path_matches`, but a one-part address counts and every written part
+/// must be the route's.
+pub fn same_route(lit: &str, uri: &str) -> bool {
+    let strip = |p: &str| -> Vec<String> {
+        let p = p.trim_matches('/');
+        let p = p.strip_prefix("api/").unwrap_or(p);
+        p.split('/').map(String::from).collect()
+    };
+    let (a, b) = (strip(lit), strip(uri));
+    a.len() == b.len()
+        && a.iter().any(|x| !x.starts_with('{'))
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x == y || x.starts_with('{') || y.starts_with('{'))
+        && !crossed(&a, &b)
 }
 
 /// The functions a composable defines, and those of them the page uses: named in its templates, or called by a used
@@ -1862,6 +2146,9 @@ pub fn call_kinds(code: &str) -> Vec<String> {
 }
 
 /// Words of a page key that say what kind of screen it is, not what it shows.
+/// Prop names that pick which kind of record a shared screen shows.
+const KIND_NAMES: [&str; 4] = ["kind", "type", "entity", "resource"];
+
 const GENERIC_KEY_WORDS: [&str; 14] = [
     "admin",
     "selfcare",
@@ -1916,13 +2203,72 @@ pub fn block_naming<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
     None
 }
 
-/// The fields of an object that hold a path: `endpoint: 'admin/eform/delivery'` → endpoint → admin/eform/delivery.
-pub fn path_fields(region: &str) -> BTreeMap<String, String> {
+/// The fields of an object that hold a path: `endpoint: 'admin/eform/delivery'` → endpoint → admin/eform/delivery;
+/// also a path a function of the file builds from string arguments (`endpoint: unitChild('unit-owner')`).
+pub fn path_fields(region: &str, file: &str) -> BTreeMap<String, String> {
     static F: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\b(\w+)\s*:\s*['"`]([a-zA-Z][\w\-]*(?:/[\w\-{}]+)+)/?['"`]"#).unwrap());
-    F.captures_iter(region)
+    let mut out: BTreeMap<String, String> = F
+        .captures_iter(region)
         .map(|c| (c[1].to_string(), c[2].to_string()))
-        .collect()
+        .collect();
+    for (name, path) in built_fields(region, file) {
+        out.entry(name).or_insert(path);
+    }
+    out
+}
+
+/// `endpoint: unitChild('unit-owner')` with `function unitChild(path) { return (c) => `admin/x/${c.unitId}/${path}` }`
+/// → (endpoint, admin/x/{p}/unit-owner): the function's template with its parameters filled from the arguments.
+fn built_fields(region: &str, file: &str) -> Vec<(String, String)> {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(\w+)\s*:\s*(\w+)\(\s*((?:'[^'\n]*'|"[^"\n]*")(?:\s*,\s*(?:'[^'\n]*'|"[^"\n]*"))*)\s*\)"#).unwrap()
+    });
+    static ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'([^'\n]*)'|"([^"\n]*)""#).unwrap());
+    static TPL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]*)`").unwrap());
+    static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}]*)\}").unwrap());
+    static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z][\w\-]*(?:/[\w\-{}]+)+$").unwrap());
+    let mut out = Vec::new();
+    for c in CALL.captures_iter(region) {
+        let args: Vec<String> = ARG
+            .captures_iter(&c[3])
+            .map(|a| a.get(1).or(a.get(2)).map(|m| m.as_str().to_string()).unwrap_or_default())
+            .collect();
+        let Ok(def) = Regex::new(&format!(
+            r"(?:function\s+{f}\s*\(([^)]*)\)|(?:const|let)\s+{f}\s*=\s*\(([^)]*)\)\s*(?::[^=]*)?=>)",
+            f = regex::escape(&c[2])
+        )) else {
+            continue;
+        };
+        let Some(d) = def.captures(file) else { continue };
+        let params: Vec<String> = d
+            .get(1)
+            .or(d.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.split([':', '=']).next().unwrap_or_default().trim().to_string())
+            .collect();
+        let after = &file[d.get(0).expect("match").end()..];
+        let mut until = after.len().min(400);
+        while !after.is_char_boundary(until) {
+            until -= 1;
+        }
+        let Some(t) = TPL.captures(&after[..until]) else { continue };
+        let filled = VAR.replace_all(&t[1], |v: &regex::Captures| {
+            let name = last_ident(&v[1]);
+            params
+                .iter()
+                .position(|p| p == name)
+                .and_then(|i| args.get(i).cloned())
+                .unwrap_or_else(|| "{p}".to_string())
+        });
+        let path = filled.trim_matches('/').to_string();
+        if PATH.is_match(&path) {
+            out.push((c[1].to_string(), path));
+        }
+    }
+    out
 }
 
 /// Every value of these fields that holds a path, anywhere in a file: (field, path).
@@ -1936,9 +2282,12 @@ pub fn path_values_named(text: &str, names: &[String]) -> Vec<(String, String)> 
 fn path_fields_all(text: &str) -> Vec<(String, String)> {
     static F: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\b(\w+)\s*:\s*['"`]([a-zA-Z][\w\-]*(?:/[\w\-{}]+)+)/?['"`]"#).unwrap());
-    F.captures_iter(text)
+    let mut out: Vec<(String, String)> = F
+        .captures_iter(text)
         .map(|c| (c[1].to_string(), c[2].to_string()))
-        .collect()
+        .collect();
+    out.extend(built_fields(text, text));
+    out
 }
 
 /// Template paths that start with one of these fields (`${contract.endpoint}/${id}/approve`), joined to its value.
@@ -1947,8 +2296,12 @@ pub fn joined_paths(text: &str, fields: &BTreeMap<String, String>) -> Vec<String
     static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{[^}]*\}").unwrap());
     let mut out = Vec::new();
     for c in T.captures_iter(text) {
+        // `${definition.endpoint(context)}` names the field `endpoint`
         let name = c[1]
             .trim()
+            .split('(')
+            .next()
+            .unwrap_or_default()
             .rsplit('.')
             .next()
             .unwrap_or_default()
@@ -2036,6 +2389,18 @@ pub fn keyed_block<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// `${a.b}` filled from `b: '…'` or `const b = '…'` (in the region first, then the whole file); a part that cannot be
 /// filled becomes a parameter.
 pub fn literal_paths(region: &str, file: &str, kinds: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, p) in literal_calls(region, file, kinds) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `literal_paths` with the HTTP method of the call each address is passed to (`.get('…')` → GET); None for an
+/// address kept in a url/endpoint/base field, whose method is not known.
+pub fn literal_calls(region: &str, file: &str, kinds: &[String]) -> Vec<(Option<String>, String)> {
     static STR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'([^'\n]*)'|"([^"\n]*)"|`([^`]*)`"#).unwrap());
     static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"\b(\w+)\s*(?::|=)\s*(?:'([^'\n]*/[^'\n]*)'|"([^"\n]*/[^"\n]*)"|`([^`$]*/[^`$]*)`)"#).unwrap()
@@ -2076,7 +2441,7 @@ pub fn literal_paths(region: &str, file: &str, kinds: &[String]) -> Vec<String> 
     // only strings used as an address: an HTTP call's first argument or a url/endpoint/base field (not ACL names,
     // menu paths or route paths that only look like one)
     static USE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\.(?:get|post|put|patch|delete|request|head)\s*(?:<[^>]*>)?\s*\(\s*|\bfetch\s*\(\s*|\b\w*(?:url|uri|endpoint|base|api)\w*\s*[:=]\s*)$").unwrap()
+        Regex::new(r"(?i)(?:\.(get|post|put|patch|delete|request|head)\s*(?:<[^>]*>)?\s*\(\s*|\bfetch\s*\(\s*|\b\w*(?:url|uri|endpoint|base|api)\w*\s*[:=]\s*)$").unwrap()
     });
     let mut out = Vec::new();
     for c in STR.captures_iter(region) {
@@ -2100,12 +2465,21 @@ pub fn literal_paths(region: &str, file: &str, kinds: &[String]) -> Vec<String> 
             from += 1;
         }
         let before = &before[from..];
-        if !USE.is_match(before) {
+        let Some(u) = USE.captures(before) else {
             continue;
-        }
+        };
+        let method = u
+            .get(1)
+            .map(|m| m.as_str().to_uppercase())
+            .filter(|m| m != "REQUEST");
         // `${props.kind}` stands for the page's kind (from its key); one path per kind
+        // a kind part also counts inside a value the address is built from (`${taxEndpoint(kind)}/x` with
+        // `const taxEndpoint = (kind) => `…/${kind}-return-form``)
+        let expanded = VAR.replace_all(raw, |v: &regex::Captures| {
+            values.get(last_ident(&v[1])).cloned().unwrap_or_else(|| v[0].to_string())
+        });
         let by_kind = VAR
-            .captures_iter(raw)
+            .captures_iter(&expanded)
             .any(|v| matches!(last_ident(&v[1]), "kind" | "type" | "entity" | "resource"));
         let fills: Vec<Option<&String>> = if by_kind && !kinds.is_empty() {
             kinds.iter().map(Some).collect()
@@ -2120,8 +2494,12 @@ pub fn literal_paths(region: &str, file: &str, kinds: &[String]) -> Vec<String> 
                 }
                 values.get(name).cloned().unwrap_or_else(|| "{p}".to_string())
             });
-            // a value that is itself a template (`base(id)`): its own parts become parameters
-            let filled = VAR.replace_all(&filled, "{p}");
+            // a value that is itself a template (`base(id)`): its kind part is the page's kind, its other parts
+            // become parameters
+            let filled = VAR.replace_all(&filled, |v: &regex::Captures| match kind {
+                Some(k) if matches!(last_ident(&v[1]), "kind" | "type" | "entity" | "resource") => k.clone(),
+                _ => "{p}".to_string(),
+            });
             let path = filled
                 .split('?')
                 .next()
@@ -2132,8 +2510,9 @@ pub fn literal_paths(region: &str, file: &str, kinds: &[String]) -> Vec<String> 
             if path.is_empty() || path.starts_with('{') || path.ends_with(".vue") || path.contains(".ts") {
                 continue;
             }
-            if !out.contains(&path) {
-                out.push(path);
+            let item = (method.clone(), path);
+            if !out.contains(&item) {
+                out.push(item);
             }
         }
     }
@@ -2154,7 +2533,24 @@ fn last_ident(expr: &str) -> &str {
 }
 
 /// The API paths written inside the functions a page imports by name from a module.
+#[cfg(test)]
 pub fn literal_paths_in(text: &str, functions: &BTreeSet<String>, kinds: &[String], own_code: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, p) in literal_calls_in(text, functions, kinds, own_code) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `literal_paths_in` with each address's HTTP method, as `literal_calls` gives it.
+pub fn literal_calls_in(
+    text: &str,
+    functions: &BTreeSet<String>,
+    kinds: &[String],
+    own_code: &str,
+) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     let mut seen_fn = BTreeSet::new();
     for (i, _) in text.lines().enumerate() {
@@ -2185,7 +2581,7 @@ pub fn literal_paths_in(text: &str, functions: &BTreeSet<String>, kinds: &[Strin
             region.push('\n');
         }
     }
-    for p in literal_paths(&region, text, kinds) {
+    for p in literal_calls(&region, text, kinds) {
         if !out.contains(&p) {
             out.push(p);
         }
@@ -2208,6 +2604,15 @@ pub fn path_matches(lit: &str, uri: &str) -> bool {
             .zip(&b)
             .all(|(x, y)| x == y || x.starts_with('{') || y.starts_with('{'))
         && a.iter().zip(&b).filter(|(x, y)| x == y).count() >= 2
+        && !crossed(&a, &b)
+}
+
+/// A written word stands where the route has a parameter and a written parameter where the route has a word
+/// (`…/jobsheet/{id}` against `…/{ticketId}/comment`): two different addresses that only line up by length.
+fn crossed(a: &[String], b: &[String]) -> bool {
+    let word_on_param = a.iter().zip(b).any(|(x, y)| !x.starts_with('{') && y.starts_with('{'));
+    let param_on_word = a.iter().zip(b).any(|(x, y)| x.starts_with('{') && !y.starts_with('{'));
+    word_on_param && param_on_word
 }
 
 /// The `<template>` part of a component (the whole text when it has none).
@@ -3019,7 +3424,7 @@ fn walk_menu(node: &Node, module: &str, group: &str, out: &mut Vec<MenuEntry>) {
 /// Prefix of the current fingerprint format; fingerprints without it were made by an older doctest. Bump it whenever
 /// doctest reads pages differently (new kinds of screen text, better endpoint attribution), so guides that were up
 /// to date carry over instead of all turning stale.
-pub const FINGERPRINT_VERSION: &str = "v7:";
+pub const FINGERPRINT_VERSION: &str = "v8:";
 
 /// What a page's guide depends on: what the user sees (path, labels, literal texts, menu path) and what its actions
 /// do (endpoints with their rules, permissions and messages). doctest's own bookkeeping (code files, components,
@@ -3670,7 +4075,7 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
             block.contains("admin/eform/delivery") && !block.contains("renovation"),
             "{block}"
         );
-        let fields = path_fields(block);
+        let fields = path_fields(block, block);
         assert_eq!(fields["endpoint"], "admin/eform/delivery");
         let logic = "api.put(`${contract.endpoint}/${id}/approve`); api.get(`${props.contract.endpoint}/${id}`); api.get(`${other}/x`)";
         assert_eq!(
@@ -3868,5 +4273,86 @@ const x = { label: 'booking.title', text: 'msg_key', header: 'id', placeholder: 
         let mut b = sample();
         b.labels.get_mut("en").unwrap().reverse();
         assert_eq!(fingerprint(&a), fingerprint(&b));
+    }
+
+    #[test]
+    fn addresses_built_from_the_pages_props() {
+        let props: BTreeMap<String, String> = [("role".to_string(), "selfcare".to_string())].into();
+        let file = "const endpoints = {\n  admin: { forgot: 'forgot-admin-password', reset: 'reset-admin-password' },\n  selfcare: { forgot: 'forgot-password', reset: 'reset-password' }\n}\n";
+        assert_eq!(
+            prop_url("const r = await client.put(endpoints[role].forgot, { email })", file, &props).as_deref(),
+            Some("forgot-password")
+        );
+        assert_eq!(
+            prop_url("client.get(`${endpoints[role].reset}/${encodeURIComponent(token)}`)", file, &props).as_deref(),
+            Some("reset-password/{p}")
+        );
+        let kind: BTreeMap<String, String> = [("kind".to_string(), "unloading".to_string())].into();
+        assert_eq!(
+            prop_url("await api.post(`/${kind}-permit/scan/${encodeURIComponent(token)}`)", "", &kind).as_deref(),
+            Some("unloading-permit/scan/{p}")
+        );
+        // a helper that builds the address from the kind
+        let tax = "const taxEndpoint = (kind: TaxReturnKind) => `admin/financial/sst/${kind}-return-form`\n";
+        let gst: BTreeMap<String, String> = [("kind".to_string(), "gst".to_string())].into();
+        assert_eq!(
+            prop_url("return api.get(`${taxEndpoint(kind)}/export-xls`, {", tax, &gst).as_deref(),
+            Some("admin/financial/sst/gst-return-form/export-xls")
+        );
+        // nothing from a prop: codemap's answer stands
+        assert_eq!(prop_url("api.get(`orders/${id}`)", "", &kind), None);
+        assert_eq!(prop_url("api.get('orders')", "", &kind), None);
+    }
+
+    #[test]
+    fn same_route_and_crossed_parts() {
+        assert!(same_route("forgot-password", "api/forgot-password"));
+        assert!(same_route("unloading-permit/scan/{p}", "api/unloading-permit/scan/{token}"));
+        assert!(!same_route("unloading-permit/scan/{p}", "api/loading-permit/scan/{token}"));
+        // a word against a parameter and a parameter against a word: not the same address
+        let jobsheet = "contractor/property/service-desk/general-feedback/jobsheet/{p}";
+        assert!(!path_matches(jobsheet, "api/contractor/property/service-desk/general-feedback/{ticketId}/comment"));
+        assert!(path_matches(jobsheet, "api/contractor/property/service-desk/general-feedback/jobsheet/{jobsheet}"));
+        assert!(params_align("admin/x/project/{p}", "api/admin/x/project/{project}"));
+        assert!(!params_align("admin/x/project/{p}", "api/admin/x/project/business-hour"));
+    }
+
+    #[test]
+    fn a_guard_for_another_role_drops_the_function() {
+        let code = "async function confirmRegistration() {\n  if (props.role !== 'selfcare' || !token) return;\n  await confirmSelfcareRegistration(token);\n}\nfunction other() { keep(); }\n";
+        let contractor: BTreeMap<String, String> = [("role".to_string(), "contractor".to_string())].into();
+        let out = prune_script(code, &contractor);
+        assert!(!out.contains("confirmSelfcareRegistration"));
+        assert!(out.contains("keep()"));
+        let selfcare: BTreeMap<String, String> = [("role".to_string(), "selfcare".to_string())].into();
+        assert!(prune_script(code, &selfcare).contains("confirmSelfcareRegistration"));
+    }
+
+    #[test]
+    fn path_fields_from_a_helper_function() {
+        let file = "function unitChild(path: string) {\n  return (context: Ctx) => `admin/property/property/unit/${context.unitId}/${path}`\n}\nconst defs = {\n  'unit-owner': { detailRoute: 'admin.unit.owner.detail', endpoint: unitChild('unit-owner') }\n}\n";
+        let f = path_fields(file, file);
+        assert_eq!(f.get("endpoint").map(String::as_str), Some("admin/property/property/unit/{p}/unit-owner"));
+        let fields: BTreeMap<String, String> = f.into_iter().collect();
+        assert_eq!(
+            joined_paths("api.delete(`${definition.endpoint(context)}/${id}`)", &fields),
+            vec!["admin/property/property/unit/{p}/unit-owner/{p}"]
+        );
+    }
+
+    #[test]
+    fn literal_calls_know_their_method() {
+        let t = "project(s) { return api.get(`/admin/system/parameter/project/${s.projectId}`) }";
+        assert_eq!(
+            literal_calls(t, t, &[]),
+            vec![(Some("GET".to_string()), "admin/system/parameter/project/{p}".to_string())]
+        );
+    }
+
+    #[test]
+    fn verbs_after_a_record_name_their_action() {
+        let mut f = sample();
+        f.endpoints = vec![ep("POST", "api/contractor/site/quotation/{quotationId}/accept-quotation", &[], &[])];
+        assert_eq!(actions(&f).first().map(|a| a.name.as_str()), Some("Accept"));
     }
 }
