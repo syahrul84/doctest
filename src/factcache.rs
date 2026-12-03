@@ -70,8 +70,10 @@ fn sha2_digest(b: &[u8]) -> Vec<u8> {
 
 /// Everything that changes every page's facts at once.
 fn global_key(cfg: &Config) -> String {
+    // the facts format, not every doctest build: FINGERPRINT_VERSION goes up whenever facts are read differently, so
+    // an update that changes nothing about facts keeps the cache
     let mut parts = vec![
-        crate::update::LONG_VERSION.to_string(),
+        format!("facts-{}", crate::pages::FINGERPRINT_VERSION),
         read(&cfg.root.join(crate::config::FILE)),
     ];
     if let Some(m) = &cfg.guide.modules_from {

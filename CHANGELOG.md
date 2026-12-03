@@ -6,6 +6,7 @@ Not released yet: being tested on real projects first.
 
 Fixes from the first long run on a real project:
 
+- The page-facts cache survives doctest updates: it is keyed on the facts format (fingerprint version), not the build.
 - `accept` (MCP and `doctest accept`): guides listed as changed that pass check against their page as it is now are
   marked up to date again and leave the queue; the rest stay, with their first error. For guides marked changed by
   something global (a locale file, a new fingerprint version), not by their page.
