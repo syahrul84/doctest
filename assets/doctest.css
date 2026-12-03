@@ -18,6 +18,8 @@ nav.side h4{margin:16px 0 6px;color:var(--muted);font-size:12px;text-transform:u
 nav.side ul{list-style:none;margin:0;padding:0}
 nav.side li a{display:block;padding:3px 8px;border-radius:4px;text-decoration:none;color:var(--text)}
 nav.side li a.here{background:var(--accent-soft);color:var(--accent);font-weight:600}
+nav.side ul.inner{padding-left:12px;border-left:1px solid var(--line);margin-left:8px;font-size:13px}
+.guide-list .inner{margin:4px 0 0 0;padding-left:18px}
 main{padding:24px 40px 80px;min-width:0}
 main img{max-width:100%;border:1px solid var(--line);border-radius:6px}
 table{border-collapse:collapse;width:100%;margin:12px 0;font-size:15px}

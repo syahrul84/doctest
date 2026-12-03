@@ -1,7 +1,7 @@
 //! Builds the static site under `document/` from the sources: start page, system document, user guide per
 //! language, change log, navigation and a client-side search index. Links are relative, so it works from file://.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
@@ -134,6 +134,126 @@ fn render_markdown(body: &str, rel: &Path) -> String {
     let mut out = String::new();
     html::push_html(&mut out, parser);
     out
+}
+
+/// Each guide page's parent page (same language and portal) when the menu does not list the page itself: the guide
+/// whose route name is the longest dot-prefix of its own (`admin.rems.data.lease-out.detail` →
+/// `admin.rems.data.lease-out`). Inner pages a list page opens have no menu entry of their own.
+fn page_parents(cfg: &Config, guides: &[&Source]) -> HashMap<PathBuf, PathBuf> {
+    let in_menu: HashSet<String> = cfg
+        .guide
+        .modules_from
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| crate::pages::parse_menu(&t).into_iter().map(|m| m.route_name).collect())
+        .unwrap_or_default();
+    let group = |g: &Source| (g.fm.lang.clone(), portal_of_path(cfg, &g.path));
+    let mut by_key: HashMap<((String, String), String), PathBuf> = HashMap::new();
+    for g in guides.iter().filter(|g| g.fm.kind == Kind::Page) {
+        if let Some(k) = g.fm.routes.first() {
+            by_key.entry((group(g), k.clone())).or_insert_with(|| g.path.clone());
+        }
+    }
+    let mut out = HashMap::new();
+    for g in guides.iter().filter(|g| g.fm.kind == Kind::Page) {
+        let Some(key) = g.fm.routes.first() else { continue };
+        if in_menu.contains(key) {
+            continue;
+        }
+        let mut k = key.as_str();
+        while let Some((up, _)) = k.rsplit_once('.') {
+            if let Some(p) = by_key.get(&(group(g), up.to_string()))
+                && *p != g.path
+            {
+                out.insert(g.path.clone(), p.clone());
+                break;
+            }
+            k = up;
+        }
+    }
+    out
+}
+
+/// The guide at the top of `path`'s parent chain (itself when it has no parent).
+fn root_page<'a>(path: &'a PathBuf, parents: &'a HashMap<PathBuf, PathBuf>) -> &'a PathBuf {
+    let mut p = path;
+    for _ in 0..10 {
+        match parents.get(p) {
+            Some(up) => p = up,
+            None => break,
+        }
+    }
+    p
+}
+
+/// The heading of a parent page's list of its inner pages, in the guide's language.
+fn inner_heading(lang: &str) -> &'static str {
+    match lang.split(['-', '_']).next().unwrap_or(lang) {
+        "id" | "ms" => "Halaman di dalam halaman ini",
+        "vi" => "Các trang bên trong trang này",
+        "zh" => "此页面中的页面",
+        "th" => "หน้าภายในหน้านี้",
+        "ja" => "このページ内のページ",
+        "ko" => "이 페이지 안의 페이지",
+        "ar" => "الصفحات داخل هذه الصفحة",
+        _ => "Pages inside this page",
+    }
+}
+
+/// List items that are just another guide's title (`- Lease Out detail` under Related guides) become links to it.
+fn link_titles(body: &str, from: &Path, titles: &HashMap<String, PathBuf>) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        let lead = &line[..line.len() - trimmed.len()];
+        let linked = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.contains(['[', ']', '(', '`', '*']))
+            .and_then(|t| titles.get(&t.to_lowercase()).map(|p| (t, p)))
+            .filter(|(_, p)| p.as_path() != from);
+        match linked {
+            Some((t, p)) => out += &format!("{lead}- [{t}]({})", relative(from, p)),
+            None => out += line,
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A guide in the side menu, with its inner pages nested under it.
+fn nav_item(nav: &mut String, rel: &Path, g: &Source, children: &HashMap<PathBuf, Vec<&Source>>, depth: usize) {
+    let p = out_path(&g.path);
+    let cls = if p == rel { " class=\"here\"" } else { "" };
+    *nav += &format!("<li><a{cls} href=\"{}\">{}</a>", relative(rel, &p), esc(&g.fm.title));
+    if let Some(kids) = children.get(&g.path).filter(|_| depth < 6) {
+        *nav += "<ul class=\"inner\">";
+        for k in kids {
+            nav_item(nav, rel, k, children, depth + 1);
+        }
+        *nav += "</ul>";
+    }
+    *nav += "</li>";
+}
+
+/// A guide on the contents page, with its inner pages nested under it.
+fn index_item(out: &mut String, rel: &Path, g: &Source, children: &HashMap<PathBuf, Vec<&Source>>, depth: usize) {
+    let kind = if g.fm.kind == Kind::Process { " (process)" } else { "" };
+    *out += &format!(
+        "<li><a href=\"{}\">{}</a>{kind}<br><small>{}</small>",
+        relative(rel, &out_path(&g.path)),
+        esc(&g.fm.title),
+        esc(&g.fm.summary)
+    );
+    if let Some(kids) = children.get(&g.path).filter(|_| depth < 6) {
+        *out += "<ul class=\"guide-list inner\">";
+        for k in kids {
+            index_item(out, rel, k, children, depth + 1);
+        }
+        *out += "</ul>";
+    }
+    *out += "</li>";
 }
 
 fn plain(body: &str) -> String {
@@ -347,6 +467,40 @@ pub fn build_some(
     };
     let mut search = Vec::new();
 
+    // inner pages (no menu entry of their own) sit under the page that opens them
+    let parents = page_parents(cfg, &guides);
+    let mut children: HashMap<PathBuf, Vec<&Source>> = HashMap::new();
+    for g in &guides {
+        if let Some(p) = parents.get(&g.path) {
+            children.entry(p.clone()).or_default().push(g);
+        }
+    }
+    for v in children.values_mut() {
+        v.sort_by(|a, b| (a.fm.order, &a.fm.title).cmp(&(b.fm.order, &b.fm.title)));
+    }
+    let by_path: HashMap<&PathBuf, &Source> = guides.iter().map(|g| (&g.path, *g)).collect();
+    // the chapter a guide shows in: its top page's module
+    let nav_module = |s: &Source| -> Option<String> {
+        let root = root_page(&s.path, &parents);
+        by_path
+            .get(root)
+            .map(|r| r.fm.module.clone())
+            .unwrap_or_else(|| s.fm.module.clone())
+    };
+    // titles → guide, per (language, portal), for linking plain Related guides names (unique titles only)
+    let mut titles: HashMap<(String, String), HashMap<String, PathBuf>> = HashMap::new();
+    let mut seen_titles: HashSet<(String, String, String)> = HashSet::new();
+    for g in &guides {
+        let grp = (g.fm.lang.clone(), portal_of_path(cfg, &g.path));
+        let t = g.fm.title.trim().to_lowercase();
+        let m = titles.entry(grp.clone()).or_default();
+        if !seen_titles.insert((grp.0, grp.1, t.clone())) {
+            m.remove(&t);
+        } else {
+            m.insert(t, g.path.clone());
+        }
+    }
+
     // guides by (language, portal) → module → guides
     let mut by_lang: BTreeMap<(String, String), Vec<&Source>> = BTreeMap::new();
     for g in &guides {
@@ -358,7 +512,7 @@ pub fn build_some(
     let mut guide_search = Vec::new();
     let modules_of = |list: &[&Source]| -> Vec<(String, Vec<Source>)> {
         let mut m: BTreeMap<String, Vec<Source>> = BTreeMap::new();
-        for g in list {
+        for g in list.iter().filter(|g| !parents.contains_key(&g.path)) {
             m.entry(g.fm.module.clone().unwrap_or_else(|| "general".into()))
                 .or_default()
                 .push((*g).clone());
@@ -386,7 +540,7 @@ pub fn build_some(
             }
             let same_menu = s.fm.lang == src.fm.lang
                 && portal_of_path(cfg, &s.path) == portal_of_path(cfg, c)
-                && s.fm.module == src.fm.module;
+                && nav_module(s) == nav_module(src);
             let other_lang = crate::work::swap_lang(&s.path, &src.fm.lang) == *c;
             same_menu || other_lang
         })
@@ -409,7 +563,30 @@ pub fn build_some(
             }
             continue;
         }
-        let content = render_markdown(&s.body, &rel);
+        let body = if s.path.starts_with("guide") {
+            match titles.get(&(s.fm.lang.clone(), portal_of_path(cfg, &s.path))) {
+                Some(t) => link_titles(&s.body, &s.path, t),
+                None => s.body.clone(),
+            }
+        } else {
+            s.body.clone()
+        };
+        let mut content = render_markdown(&body, &rel);
+        if let Some(kids) = children.get(&s.path) {
+            content += &format!(
+                "\n<h2>{}</h2>\n<ul class=\"guide-list\">",
+                esc(inner_heading(&s.fm.lang))
+            );
+            for k in kids {
+                content += &format!(
+                    "<li><a href=\"{}\">{}</a><br><small>{}</small></li>",
+                    relative(&rel, &out_path(&k.path)),
+                    esc(&k.fm.title),
+                    esc(&k.fm.summary)
+                );
+            }
+            content += "</ul>\n";
+        }
         let (lang, langs_html, nav_extra) = if s.path.starts_with("guide") {
             let lang = s.fm.lang.as_str();
             let mut langs = String::new();
@@ -448,13 +625,7 @@ pub fn build_some(
             ) {
                 nav += &format!("<h4>{}</h4><ul>", esc(&module));
                 for g in gs {
-                    let p = out_path(&g.path);
-                    let cls = if p == rel { " class=\"here\"" } else { "" };
-                    nav += &format!(
-                        "<li><a{cls} href=\"{}\">{}</a></li>",
-                        relative(&rel, &p),
-                        esc(&g.fm.title)
-                    );
+                    nav_item(&mut nav, &rel, &g, &children, 0);
                 }
                 nav += "</ul>";
             }
@@ -519,13 +690,7 @@ pub fn build_some(
         for (module, gs) in modules_of(list) {
             content += &format!("<h2>{}</h2>\n<ul class=\"guide-list\">", esc(&module));
             for g in gs {
-                let kind = if g.fm.kind == Kind::Process { " (process)" } else { "" };
-                content += &format!(
-                    "<li><a href=\"{}\">{}</a>{kind}<br><small>{}</small></li>",
-                    relative(&rel, &out_path(&g.path)),
-                    esc(&g.fm.title),
-                    esc(&g.fm.summary)
-                );
+                index_item(&mut content, &rel, &g, &children, 0);
             }
             content += "</ul>\n";
         }
@@ -700,6 +865,56 @@ mod tests {
 
     fn read(cfg: &Config, rel: &str) -> String {
         fs::read_to_string(cfg.out.join(rel)).unwrap_or_else(|_| panic!("{rel} not built"))
+    }
+
+    #[test]
+    fn inner_pages_sit_under_the_page_that_opens_them() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = shop_config(d.path());
+        cfg.guide.modules_from = None;
+        let sources = vec![
+            src(
+                "guide/en/tenancy/admin-rems-data-lease-out.md",
+                "---\ntitle: Lease Out\nkind: page\nmodule: tenancy\nroutes: [admin.rems.data.lease-out]\nsummary: The list.\n---\nThe list.\n\n## Related guides\n\n- Lease out details\n- Something else\n",
+            ),
+            src(
+                "guide/en/rems/admin-rems-data-lease-out-detail.md",
+                "---\ntitle: Lease out details\nkind: page\nmodule: rems\nroutes: [admin.rems.data.lease-out.detail]\norder: 1\nsummary: One lease.\n---\nDetail.\n",
+            ),
+            src(
+                "guide/en/rems/admin-rems-data-lease-out-variation.md",
+                "---\ntitle: Variation\nkind: page\nmodule: rems\nroutes: [admin.rems.data.lease-out.variation]\norder: 2\n---\nVariation.\n",
+            ),
+            src(
+                "guide/en/rems/admin-rems-report-x.md",
+                "---\ntitle: Some report\nkind: page\nmodule: rems\nroutes: [admin.rems.report.x]\n---\nReport.\n",
+            ),
+        ];
+        build(&cfg, &sources, &State::default()).unwrap();
+        let list = read(&cfg, "guide/en/tenancy/admin-rems-data-lease-out.html");
+        // the parent lists its inner pages
+        assert!(list.contains("<h2>Pages inside this page</h2>"), "{list}");
+        assert!(list.contains(
+            r#"href="../rems/admin-rems-data-lease-out-detail.html">Lease out details</a><br><small>One lease.</small>"#
+        ));
+        assert!(list.contains(r#"href="../rems/admin-rems-data-lease-out-variation.html">Variation</a>"#));
+        // a Related guides name that is a guide's title is a link; others stay text
+        assert!(
+            list.contains(r#"<li><a href="../rems/admin-rems-data-lease-out-detail.html">Lease out details</a></li>"#),
+            "{list}"
+        );
+        assert!(list.contains("<li>Something else</li>"));
+        // in the side menu the inner pages are nested under Lease Out, in its chapter
+        let detail = read(&cfg, "guide/en/rems/admin-rems-data-lease-out-detail.html");
+        let nav = &detail[detail.find("<nav").unwrap()..detail.find("</nav>").unwrap()];
+        let lease = nav.find(">Lease Out</a>").unwrap();
+        let inner = nav.find("<ul class=\"inner\">").unwrap();
+        assert!(lease < inner && inner < nav.find("Lease out details").unwrap(), "{nav}");
+        assert!(nav.find("<h4>tenancy</h4>").unwrap() < lease);
+        // the report has no parent page: it stays in its own chapter
+        assert!(nav.contains("<h4>rems</h4>") && nav.find("<h4>rems</h4>").unwrap() < nav.find("Some report").unwrap());
+        let gi = read(&cfg, "guide/en/index.html");
+        assert!(gi.find(">Lease Out</a>").unwrap() < gi.find(">Lease out details</a>").unwrap());
     }
 
     #[test]

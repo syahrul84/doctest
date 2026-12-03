@@ -6,6 +6,10 @@ Not released yet: being tested on real projects first.
 
 Fixes from the first long run on a real project:
 
+- Guide site: inner pages a list page opens (no menu entry of their own, e.g. a lease-out's detail and variation) sit
+  under that page: nested in the side menu and on the contents page in its chapter, and listed with links under
+  "Pages inside this page" at the end of the parent's guide. Related guides names that are a guide's title become
+  links. Nothing in the guide sources changes.
 - The page-facts cache survives doctest updates: it is keyed on the facts format (fingerprint version), not the build.
 - `accept` (MCP and `doctest accept`): guides listed as changed that pass check against their page as it is now are
   marked up to date again and leave the queue; the rest stay, with their first error. For guides marked changed by
