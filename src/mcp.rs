@@ -147,6 +147,12 @@ pub fn tools() -> Value {
         ),
         tool("build", "Rebuild all HTML under the document folder.", json!({}), &[]),
         tool(
+            "accept",
+            "Mark guides that status lists as changed up to date again when they pass check against their page as it is now (no UI name the page lacks, every required action, working links). For guides marked changed by something global (a locale file, a new fingerprint version) rather than their page. Guides with errors stay queued, with the first error. dry_run: only say what would be marked. Long: reports progress.",
+            json!({"dry_run": {"type": "boolean"}, "changed": {"type": "boolean"}, "only": {"type": "array", "items": {"type": "string"}, "description": "route keys or guide paths, * at the end"}}),
+            &[]
+        ),
+        tool(
             "check",
             "Check guides against pages, links, images, env keys, failing doctest tests; lists known-bug tests and code points. Narrow it with changed: true (guides git sees changed) or only: [route keys or guide paths, * allowed]; a narrowed check skips the project-wide parts.",
             json!({"changed": {"type": "boolean"}, "only": {"type": "array", "items": {"type": "string"}}}),
@@ -515,6 +521,16 @@ impl Server {
                 let sources = source::sources(&p.cfg)?;
                 let r = crate::html::build(&p.cfg, &sources, &State::load(&p.cfg))?;
                 text(format!("built {} files in {}", r.written.len(), p.cfg.out.display()))
+            }
+            "accept" => {
+                let st = State::load(&p.cfg);
+                let only = crate::check::Only {
+                    changed: args.get("changed").and_then(Value::as_bool).unwrap_or(false),
+                    names: strings("only"),
+                };
+                let r = crate::check::accept(&p.cfg, &mut *p.api, &st, progress, &only)?;
+                let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                text(crate::check::apply_accept(&p.cfg, &r, dry)?)
             }
             "check" => {
                 let mut st = State::load(&p.cfg);
@@ -3160,6 +3176,7 @@ mod tests {
                 "write_test",
                 "run_tests",
                 "build",
+                "accept",
                 "check",
                 "issues",
                 "verify_changes",

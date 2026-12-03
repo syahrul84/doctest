@@ -71,6 +71,20 @@ enum Command {
         /// Check only these guides: route keys or source paths (`admin.orders.*`, `guide/en/orders/x.md`)
         only: Vec<String>,
     },
+    /// Mark guides listed as changed up to date again when they pass check against their page as it is now (for
+    /// guides marked changed by something global, like a locale file or a new fingerprint version)
+    Accept {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// Only say what would be marked; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Only the guides git sees as changed or new
+        #[arg(long)]
+        changed: bool,
+        /// Only these guides: route keys or source paths (`admin.orders.*`)
+        only: Vec<String>,
+    },
     /// Rebuild all HTML under the document folder from its sources
     Build {
         #[arg(long, default_value = ".")]
@@ -309,6 +323,23 @@ fn main() -> ExitCode {
             limit,
         } => status_cmd(&project, &scope, base.as_deref(), limit).map(|t| (t, true)),
         Command::Check { project, changed, only } => check_cmd(&project, check::Only { changed, names: only }),
+        Command::Accept {
+            project,
+            dry_run,
+            changed,
+            only,
+        } => load(&project).and_then(|cfg| {
+            let st = state::State::load(&cfg);
+            let mut api = codemap::LiveCodemap::new(&cfg);
+            let r = check::accept(
+                &cfg,
+                &mut api,
+                &st,
+                &progress::Stderr::default(),
+                &check::Only { changed, names: only },
+            )?;
+            check::apply_accept(&cfg, &r, dry_run).map(|t| (t, true))
+        }),
         Command::Build { project } => build_cmd(&project).map(|t| (t, true)),
         Command::Shrink { project } => load(&project).and_then(|cfg| {
             let shots::Shrunk {

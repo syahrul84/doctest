@@ -6,6 +6,9 @@ Not released yet: being tested on real projects first.
 
 Fixes from the first long run on a real project:
 
+- `accept` (MCP and `doctest accept`): guides listed as changed that pass check against their page as it is now are
+  marked up to date again and leave the queue; the rest stay, with their first error. For guides marked changed by
+  something global (a locale file, a new fingerprint version), not by their page.
 - Fixes from the next irems run: test names PHPUnit's printer cut at the terminal width no longer make passing rows
   "did not run" (a `docker exec` run line gets `-e COLUMNS=250`, local runs COLUMNS, and a cut name still counts for
   the one row it can be); `doctest login` counts a sign-in that only gives a stored token a new value, sees httpOnly

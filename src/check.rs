@@ -68,6 +68,146 @@ fn git_changed_sources(cfg: &Config) -> BTreeSet<std::path::PathBuf> {
         .collect()
 }
 
+/// What `accept` did: guides that pass check against their current page and are up to date again, guides kept as
+/// changed (with their first error), and how many were up to date already.
+#[derive(Debug, Default)]
+pub struct AcceptReport {
+    /// (page key, current fingerprint)
+    pub accepted: Vec<(String, String)>,
+    pub kept: Vec<(String, String)>,
+    pub already: usize,
+}
+
+/// Page guides marked as changed are checked against their page as it is now; those with no errors (no UI name the
+/// page lacks, every required action, working links) count as up to date again. For guides marked changed only
+/// because something global moved (an older fingerprint, a locale file), not because their page did. The caller
+/// stores `accepted`.
+pub fn accept(
+    cfg: &Config,
+    api: &mut dyn CodemapApi,
+    state: &State,
+    progress: &dyn crate::progress::Progress,
+    only: &Only,
+) -> Result<AcceptReport, String> {
+    let mut r = AcceptReport::default();
+    let sources = source::sources(cfg)?;
+    let labels = Labels::load(&cfg.frontends, &cfg.backend, &cfg.languages);
+    let changed = if only.changed {
+        git_changed_sources(cfg)
+    } else {
+        BTreeSet::new()
+    };
+    let primary = cfg.primary_language().to_string();
+    let picked: Vec<&source::Source> = sources
+        .iter()
+        .filter(|s| s.fm.kind == Kind::Page && s.fm.lang == primary && s.path.starts_with("guide"))
+        .filter(|s| {
+            let key = s.fm.routes.first().cloned().unwrap_or_default();
+            only.all()
+                || (only.changed && changed.contains(&s.path))
+                || only.names.iter().any(|n| {
+                    let path = s.path.to_string_lossy();
+                    crate::work::page_matches(&key, &path, std::slice::from_ref(n))
+                        || path == n.trim_start_matches("_source/")
+                })
+        })
+        .collect();
+    let mut fb = FactBuilder::new(api, cfg, &labels);
+    let pages = fb.pages()?;
+    let mut cache = crate::factcache::FactCache::load(cfg);
+    let started = std::time::Instant::now();
+    for (n, s) in picked.iter().enumerate() {
+        let left = if n >= 5 {
+            let per = started.elapsed().as_secs_f64() / n as f64;
+            format!(
+                " (about {} left)",
+                crate::work::duration((per * (picked.len() - n) as f64) as u64)
+            )
+        } else {
+            String::new()
+        };
+        progress.step(
+            n + 1,
+            picked.len(),
+            &format!("checking changed guides against their pages{left}"),
+        );
+        let key = s.fm.routes.first().cloned().unwrap_or_default();
+        let Some(page) = pages.iter().find(|p| p.key == key) else {
+            r.kept.push((key, "the page no longer exists".into()));
+            continue;
+        };
+        let f = match cache.get(cfg, &key, &labels) {
+            Some(f) => f,
+            None => {
+                let f = fb.facts(page)?;
+                cache.put(cfg, &f, &labels);
+                f
+            }
+        };
+        let fp = fingerprint(&f);
+        if state.pages.get(&key).and_then(|p| p.documented_fingerprint.as_deref()) == Some(fp.as_str()) {
+            r.already += 1;
+            continue;
+        }
+        let errors: Vec<String> = check_source(s, Some(&f), cfg, &sources)
+            .into_iter()
+            .filter(|p| p.level == Level::Error)
+            .map(|p| p.message)
+            .collect();
+        match errors.first() {
+            None => r.accepted.push((key, fp)),
+            Some(e) => r.kept.push((
+                key,
+                if errors.len() > 1 {
+                    format!("{e} (+{} more)", errors.len() - 1)
+                } else {
+                    e.clone()
+                },
+            )),
+        }
+    }
+    cache.save();
+    Ok(r)
+}
+
+/// Stores what `accept` found (unless `dry_run`) and says it in a few lines.
+pub fn apply_accept(cfg: &Config, r: &AcceptReport, dry_run: bool) -> Result<String, String> {
+    if !dry_run && !r.accepted.is_empty() {
+        let primary = cfg.primary_language().to_string();
+        State::update(cfg, |st| {
+            for (key, fp) in &r.accepted {
+                let e = st.pages.entry(key.clone()).or_default();
+                e.fingerprint = fp.clone();
+                e.documented_fingerprint = Some(fp.clone());
+                // its guide item leaves the queue: nothing to write
+                let id = format!("guide:{primary}:{key}");
+                st.queue.retain(|q| *q != id);
+                st.claims.remove(&id);
+                st.reasons.remove(&id);
+                st.item_portals.remove(&id);
+            }
+        })?;
+    }
+    let mut out = format!(
+        "{} guide(s) pass check against their page and {} up to date again; {} still need writing; {} were up to date already",
+        r.accepted.len(),
+        if dry_run { "would be marked" } else { "are marked" },
+        r.kept.len(),
+        r.already
+    );
+    if !r.kept.is_empty() {
+        out += "\nstill marked as changed (first error):";
+        for (k, e) in r.kept.iter().take(30) {
+            out += &format!("\n- {k}: {e}");
+        }
+        if r.kept.len() > 30 {
+            out += &format!("\n- … and {} more", r.kept.len() - 30);
+        }
+    }
+    out += "\nAccepted guides passed check (UI names, actions, links), but check cannot see a new field or step the text never mentions: read the ones for pages you know changed.";
+    Ok(out)
+}
+
 #[cfg(test)]
 pub fn run(
     cfg: &Config,
@@ -331,5 +471,71 @@ mod tests {
             "{:#?}",
             r.points
         );
+    }
+
+    #[test]
+    fn accept_marks_guides_that_pass_check_and_keeps_the_rest() {
+        let (_d, cfg) = crate::work::tests::project();
+        let guide = cfg.out.join("_source/guide/en/orders/shop-orders-create.md");
+        std::fs::create_dir_all(guide.parent().unwrap()).unwrap();
+        std::fs::write(
+            &guide,
+            "---\ntitle: New Order\nkind: page\nmodule: orders\nroutes: [shop.orders.create]\n---\nClick **Save**.\n",
+        )
+        .unwrap();
+        // marked changed by something global: its old fingerprint is from an older version
+        let mut st = State::default();
+        st.pages
+            .entry("shop.orders.create".into())
+            .or_default()
+            .documented_fingerprint = Some("v6:old".into());
+        st.queue = vec!["guide:en:shop.orders.create".into()];
+        st.save(&cfg).unwrap();
+        let r = accept(
+            &cfg,
+            &mut crate::work::tests::api(),
+            &st,
+            &crate::progress::Silent,
+            &Only::default(),
+        )
+        .unwrap();
+        assert_eq!(r.accepted.len(), 1, "{r:?}");
+        let dry = apply_accept(&cfg, &r, true).unwrap();
+        assert!(dry.contains("would be marked"), "{dry}");
+        assert!(State::load(&cfg).queue.len() == 1, "a dry run changes nothing");
+        apply_accept(&cfg, &r, false).unwrap();
+        let st = State::load(&cfg);
+        assert!(st.queue.is_empty());
+        assert_eq!(
+            st.pages["shop.orders.create"].documented_fingerprint.as_deref(),
+            Some(r.accepted[0].1.as_str())
+        );
+        let r2 = accept(
+            &cfg,
+            &mut crate::work::tests::api(),
+            &st,
+            &crate::progress::Silent,
+            &Only::default(),
+        )
+        .unwrap();
+        assert_eq!((r2.accepted.len(), r2.already), (0, 1));
+        // a guide that names a button the page does not have stays changed
+        std::fs::write(
+            &guide,
+            "---\ntitle: New Order\nkind: page\nmodule: orders\nroutes: [shop.orders.create]\n---\nClick **Teleport**.\n",
+        )
+        .unwrap();
+        let mut st = st;
+        st.pages.get_mut("shop.orders.create").unwrap().documented_fingerprint = Some("v6:old".into());
+        let r3 = accept(
+            &cfg,
+            &mut crate::work::tests::api(),
+            &st,
+            &crate::progress::Silent,
+            &Only::default(),
+        )
+        .unwrap();
+        assert!(r3.accepted.is_empty() && r3.kept.len() == 1, "{r3:?}");
+        assert!(r3.kept[0].1.contains("Teleport"), "{r3:?}");
     }
 }

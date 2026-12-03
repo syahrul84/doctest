@@ -205,6 +205,7 @@ The MCP tools behind these commands:
 | `facts` | Everything for one work item: real labels, texts, endpoints, rules, messages, menu path, skeleton |
 | `write_doc` | Store a guide/translation/system section; refused if it names UI the page lacks |
 | `shoot` | Take or retake a screenshot from a spec; returns the image |
+| `accept` | Guides status lists as changed that pass check against their page as it is now are marked up to date again (`dry_run` to look first); for changes made by something global, like a locale file |
 | `cases`, `write_test` | Expected cases and who covers them; add data-provider rows, run them (only that test file), keep the rows whose own data set passed and report the others with PHPUnit's message; `tests: [...]` writes several targets with one test run; `skip: "why"` marks a target PHPUnit cannot test |
 | `run_tests`, `check`, `build` | Run doctest's tests; check everything (CI); rebuild the HTML |
 | `issues` | Code to fix, as points |
