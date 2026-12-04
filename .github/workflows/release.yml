@@ -51,11 +51,18 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum doctest-* > SHA256SUMS && cat SHA256SUMS
+      - name: Checksums and notes
+        run: |
+          cd dist && sha256sum doctest-* > SHA256SUMS && cat SHA256SUMS && cd ..
+          # The section of CHANGELOG.md for this version.
+          awk -v v="${GITHUB_REF_NAME#v}" '
+            /^## / { on = index($0, "[" v "]") > 0; next }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || echo "doctest $GITHUB_REF_NAME" > notes.md
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --title "doctest $GITHUB_REF_NAME" --generate-notes \
+          gh release create "$GITHUB_REF_NAME" dist/* --title "doctest $GITHUB_REF_NAME" --notes-file notes.md \
             || gh release upload "$GITHUB_REF_NAME" dist/* --clobber

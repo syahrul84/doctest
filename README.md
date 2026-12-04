@@ -23,9 +23,34 @@ screenshots, runs the tests and builds the HTML.
 
 ## Install
 
+### Download (recommended)
+
+Ready-made programs for macOS (Apple Silicon and Intel) and Linux (x86-64 and ARM64) are on the
+[Releases](https://github.com/syahrul84/doctest/releases) page. To install the latest one:
+
+```bash
+curl -fsSL https://github.com/syahrul84/doctest/releases/latest/download/doctest-aarch64-apple-darwin.tar.gz | tar xz
+```
+
+Use the file for your machine: `doctest-aarch64-apple-darwin` (Mac with Apple Silicon), `doctest-x86_64-apple-darwin`
+(Intel Mac), `doctest-x86_64-unknown-linux-gnu` or `doctest-aarch64-unknown-linux-gnu` (Linux). Then put it on your
+`PATH`, check it, and connect it to Claude Code:
+
+```bash
+mkdir -p ~/.local/bin && mv doctest ~/.local/bin/
+doctest --version
+doctest setup                                   # registers the MCP server and adds a rule block to ~/.claude/CLAUDE.md
+```
+
+If macOS refuses to open a file downloaded with a browser, remove the download flag once:
+`xattr -d com.apple.quarantine ~/.local/bin/doctest`. Each release has a `SHA256SUMS` file to check the downloads
+against. Later versions: `doctest update`.
+
+### Cargo
+
 ```bash
 cargo build --release && ./install.sh          # copies target/release/doctest to ~/.local/bin
-doctest setup                                   # registers the MCP server and adds a rule block to ~/.claude/CLAUDE.md
+doctest setup
 ```
 
 `doctest setup --scope project` does it for one project instead (`.mcp.json`, the project's `CLAUDE.md`, and
