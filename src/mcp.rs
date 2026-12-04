@@ -2360,8 +2360,10 @@ fn doctest_home(cfg: &Config, target: &str, method: Option<&str>) -> Option<(Pat
     let file = cfg.backend.join(&c.file);
     let class = c.test.split("::").next().unwrap_or_default().to_string();
     let ns = std::fs::read_to_string(&file).ok().and_then(|text| {
-        text.lines()
-            .find_map(|l| l.strip_prefix("namespace ").map(|n| n.trim_end_matches(';').trim().to_string()))
+        text.lines().find_map(|l| {
+            l.strip_prefix("namespace ")
+                .map(|n| n.trim_end_matches(';').trim().to_string())
+        })
     })?;
     Some((file, class, ns))
 }

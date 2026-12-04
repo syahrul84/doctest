@@ -391,7 +391,10 @@ const SHOT_LIMIT: Duration = Duration::from_secs(90);
 
 /// Is a running Chrome using this profile folder (`--user-data-dir=<dir>`)?
 fn profile_in_use(dir: &Path) -> bool {
-    let Ok(out) = std::process::Command::new("ps").args(["-axww", "-o", "command="]).output() else {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axww", "-o", "command="])
+        .output()
+    else {
         return false;
     };
     let want = format!("--user-data-dir={}", dir.display());
