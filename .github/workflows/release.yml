@@ -1,15 +1,22 @@
 name: release
 
-# Runs only when a version tag (v0.1.0 …) is pushed. Nothing is released until then.
+# Runs when a version tag (v0.1.0 …) is pushed. Run it by hand with a tag to add downloads a release is missing
+# (a new platform for an old version): the release's other downloads and their checksums are kept.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to add missing downloads to (v0.1.0)"
+        required: true
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -21,32 +28,50 @@ jobs:
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
           - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: x86_64-apple-darwin, os: macos-15 }
+          - { target: x86_64-pc-windows-msvc, os: windows-2022 }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - name: Tag matches Cargo.toml version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1; }
+          test "v$version" = "$TAG" || { echo "tag $TAG but Cargo.toml says $version"; exit 1; }
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      # the tests use Unix shell scripts, so they run on macOS and Linux only
       - run: cargo test --locked
-        if: matrix.target != 'x86_64-apple-darwin'
+        if: matrix.target != 'x86_64-apple-darwin' && runner.os != 'Windows'
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
           dir=target/${{ matrix.target }}/release
-          "$dir/doctest" --version || true   # x86_64 macOS is cross-built
-          tar -C "$dir" -czf "doctest-${{ matrix.target }}.tar.gz" doctest
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$dir/doctest.exe" --version
+            (cd "$dir" && 7z a -tzip "$GITHUB_WORKSPACE/doctest-${{ matrix.target }}.zip" doctest.exe)
+            # Windows' own tar.exe can unpack it
+            mkdir -p "$RUNNER_TEMP/unzip"
+            /c/Windows/System32/tar.exe -xf "doctest-${{ matrix.target }}.zip" -C "$RUNNER_TEMP/unzip"
+            "$RUNNER_TEMP/unzip/doctest.exe" --version
+          else
+            "$dir/doctest" --version || true   # x86_64 macOS is cross-built
+            tar -C "$dir" -czf "doctest-${{ matrix.target }}.tar.gz" doctest
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: doctest-${{ matrix.target }}
-          path: doctest-${{ matrix.target }}.tar.gz
+          path: doctest-${{ matrix.target }}.*
 
   release:
     needs: build
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -55,14 +80,30 @@ jobs:
         run: |
           cd dist && sha256sum doctest-* > SHA256SUMS && cat SHA256SUMS && cd ..
           # The section of CHANGELOG.md for this version.
-          awk -v v="${GITHUB_REF_NAME#v}" '
+          awk -v v="${TAG#v}" '
             /^## / { on = index($0, "[" v "]") > 0; next }
             on { print }
           ' CHANGELOG.md > notes.md
-          test -s notes.md || echo "doctest $GITHUB_REF_NAME" > notes.md
+          test -s notes.md || echo "doctest $TAG" > notes.md
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --title "doctest $GITHUB_REF_NAME" --notes-file notes.md \
-            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          existing=$(gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null || true)
+          if [ -z "$existing" ]; then
+            gh release create "$TAG" dist/* --title "doctest $TAG" --notes-file notes.md
+            exit 0
+          fi
+          # the release is out: add only the downloads it lacks, keeping the others and their checksums
+          gh release download "$TAG" -p SHA256SUMS -D old
+          new=()
+          for f in dist/doctest-*; do
+            n=$(basename "$f")
+            if ! grep -qx "$n" <<<"$existing"; then
+              (cd dist && sha256sum "$n") >> old/SHA256SUMS
+              new+=("$f")
+            fi
+          done
+          if [ ${#new[@]} -eq 0 ]; then echo "nothing missing from $TAG"; exit 0; fi
+          cat old/SHA256SUMS
+          gh release upload "$TAG" "${new[@]}" old/SHA256SUMS --clobber

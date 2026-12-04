@@ -30,3 +30,11 @@ jobs:
       # the tests that need Chrome are #[ignore]d and do not run here
       - run: cargo test --locked
       - run: cargo build --release --locked
+
+  # the Windows download must keep building (the tests use Unix shell scripts, so they are not run here)
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --release --locked
