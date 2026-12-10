@@ -38,38 +38,15 @@ pub struct State {
     pub untestable: BTreeMap<String, String>,
 }
 
-/// A lock held by creating a file; removed on drop. A lock older than two minutes is taken over.
-pub struct FileLock(PathBuf);
+/// A lock held through the operating system's file lock on a lock file. The system lets go of it when the holder
+/// ends, even when it is killed, so a lock file left behind never blocks anyone. The file itself stays (deleting it
+/// while another process waits on it would let two holders in).
+pub struct FileLock {
+    _file: std::fs::File,
+}
 
 impl FileLock {
-    /// The lock if nobody holds it (or its holder is gone), without waiting.
-    pub fn try_acquire(path: PathBuf, stale_secs: u64) -> Result<Option<FileLock>, String> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        }
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => Ok(Some(FileLock(path))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let old = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age.as_secs() > stale_secs);
-                if old {
-                    let _ = std::fs::remove_file(&path);
-                }
-                Ok(None)
-            }
-            Err(e) => Err(format!("cannot lock {}: {e}", path.display())),
-        }
-    }
-
-    pub fn acquire(path: PathBuf) -> Result<FileLock, String> {
-        FileLock::acquire_with(path, 120)
-    }
-
-    /// `stale_secs`: a lock file older than this is taken over (a crashed holder).
-    pub fn acquire_with(path: PathBuf, stale_secs: u64) -> Result<FileLock, String> {
+    fn open(path: &std::path::Path) -> Result<(PathBuf, std::fs::File), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
@@ -79,39 +56,51 @@ impl FileLock {
             path.file_name(),
         ) {
             (Some(dir), Some(name)) => dir.join(name),
-            _ => path,
+            _ => path.to_path_buf(),
         };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        Ok((path, file))
+    }
+
+    /// The lock if nobody holds it, without waiting.
+    pub fn try_acquire(path: PathBuf, _stale_secs: u64) -> Result<Option<FileLock>, String> {
+        let (path, file) = FileLock::open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(FileLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
+        }
+    }
+
+    pub fn acquire(path: PathBuf) -> Result<FileLock, String> {
+        FileLock::acquire_with(path, 120)
+    }
+
+    /// Waits for the lock; gives up after `wait_secs` (at least ten minutes) while another live doctest holds it.
+    pub fn acquire_with(path: PathBuf, wait_secs: u64) -> Result<FileLock, String> {
+        let (path, file) = FileLock::open(&path)?;
         let started = std::time::Instant::now();
         loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(FileLock(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let old = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age.as_secs() > stale_secs);
-                    if old {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if started.elapsed().as_secs() > stale_secs.max(600) {
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if started.elapsed().as_secs() > wait_secs.max(600) {
                         return Err(format!(
-                            "waited too long for {}; remove it if no doctest is running",
+                            "waited too long for {}: another doctest that is still running holds it",
                             path.display()
                         ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("cannot lock {}: {e}", path.display())),
             }
         }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -318,7 +307,7 @@ impl State {
                 }
             }
             if started.elapsed().as_secs() > 3600 {
-                return Err("waited an hour for a free test slot; remove document/.doctest/tests-*.lock if no doctest is running".into());
+                return Err("waited an hour for a free test slot: other doctest runs still hold every slot".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -340,6 +329,18 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_file_left_behind_does_not_block_and_a_held_lock_does() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("x.lock");
+        // a lock file an earlier doctest left when it was killed: no one holds it
+        std::fs::write(&path, "").unwrap();
+        let held = FileLock::acquire_with(path.clone(), 1).unwrap();
+        assert!(FileLock::try_acquire(path.clone(), 1).unwrap().is_none(), "held");
+        drop(held);
+        assert!(FileLock::try_acquire(path, 1).unwrap().is_some(), "free again");
+    }
 
     fn cfg(dir: &std::path::Path) -> Config {
         std::fs::write(dir.join(".doctest.toml"), "[project]\nname=\"x\"\n").unwrap();

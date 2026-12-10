@@ -881,10 +881,20 @@ pub struct RunResult {
     pub output: String,
 }
 
+/// A test method's name as words to compare, however it is printed: PHPUnit's raw `test_getAllItems_route`, or
+/// Collision's `get all items route` (underscores and camelCase humps become spaces, so spaces are left out).
 fn norm_name(s: &str) -> String {
-    let s = s.trim().to_lowercase().replace('_', " ");
+    let s = s.trim().replace('_', " ");
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    s.strip_prefix("test ").map(String::from).unwrap_or(s)
+    let s = s
+        .strip_prefix("test ")
+        .or_else(|| s.strip_prefix("Test "))
+        .map(String::from)
+        .unwrap_or(s);
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
 }
 
 static DATASET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(.*?)(?: with data set "(.*?)"|#(\S+))"#).unwrap());
@@ -1159,12 +1169,6 @@ pub fn quote_for(template: &str, value: &str) -> String {
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
-}
-
-/// Runs `[tests] run` with `--filter <filter>` in the backend repo; with `file`, only that test file is loaded
-/// (another worker's file being written cannot break the run).
-pub fn run(cfg: &Config, filter: &str, slot: usize) -> Result<RunResult, String> {
-    run_in(cfg, &[], filter, slot)
 }
 
 /// The run line for a slot: `{slot}` is the slot number (1..N), for a database per parallel run. A `docker exec`
@@ -1790,6 +1794,22 @@ mod tests {
         );
         assert!(!php.contains("test_amend"), "{php}");
         assert!(repair_empty(&cfg).is_empty());
+    }
+
+    #[test]
+    fn camel_case_methods_match_their_printed_names() {
+        let out = "  ✓ get all checklist items route with data set \"guest\"   0.10s\n  ⨯ get all checklist items route with data set \"ok\"   0.12s\n";
+        let r = parse_output(out);
+        assert_eq!(r.row("test_getAllChecklistItems_route", "guest"), Some(true));
+        assert_eq!(r.row("test_getAllChecklistItems_route", "ok"), Some(false));
+        assert!(same_method(
+            "Tests\\Feature\\XTest::test_getAllChecklistItems_route with data set \"ok\"",
+            "test_getAllChecklistItems_route"
+        ));
+        assert!(!same_method(
+            "get all checklist route",
+            "test_getAllChecklistItems_route"
+        ));
     }
 
     #[test]
