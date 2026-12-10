@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+- `write_test` no longer rolls back camelCase test methods (`test_getAllChecklistItems_route`) whose rows pass: they
+  are matched to PHPUnit's printed name ("get all checklist items route").
+- `run_tests` with no filter runs doctest's tests a few files at a time instead of one filter of every method, which
+  PHPUnit answered with "No tests found".
+- Locks use the system's file locks: a doctest that was killed no longer leaves lock files that make later
+  `write_test` calls wait.
+- Windows (x86-64) download in the release.
+
 ## [0.1.0] - 2026-12-04
 
 First release. doctest keeps a Laravel + Vue 2/3 project's user guide, system document and PHPUnit tests current,

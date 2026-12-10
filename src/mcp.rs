@@ -2916,23 +2916,28 @@ fn write_run(cfg: &Config, run: Vec<(usize, PreparedTest)>) -> Vec<(usize, Strin
 
 fn run_tests(p: &mut Project, filter: Option<&str>) -> Result<String, String> {
     let cfg = p.cfg.clone();
-    let filter = match filter {
-        Some(f) => f.to_string(),
+    let batches = match filter {
+        Some(f) => vec![(Vec::new(), f.to_string())],
         None => {
-            if crate::ledger::scan(&cfg, &[])
-                .iter()
-                .all(|c| c.source != CoverSource::Doctest)
-            {
+            let b = all_batches(&cfg);
+            if b.is_empty() {
                 return Ok("doctest has written no tests yet".into());
             }
-            filter_all(&cfg)
+            b
         }
     };
     // empty data providers older versions left would fail every run, filtered or not
     let repaired = testwrite::repair_empty(&cfg);
     let res = {
         let (_lock, slot) = State::test_slot(&cfg)?;
-        testwrite::run(&cfg, &filter, slot)?
+        let mut all = testwrite::RunResult::default();
+        for (files, filter) in &batches {
+            let r = testwrite::run_in(&cfg, files, filter, slot)?;
+            all.passed.extend(r.passed);
+            all.failed.extend(r.failed);
+            all.output.push_str(&r.output);
+        }
+        all
     };
     let failing: Vec<String> = res
         .failed
@@ -2966,22 +2971,50 @@ fn run_tests(p: &mut Project, filter: Option<&str>) -> Result<String, String> {
     ))
 }
 
-/// A --filter for every doctest method, per class.
-fn filter_all(cfg: &Config) -> String {
-    let mut by_class: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+/// Every doctest method as runs of a few test files each, with a --filter of their doctest methods: one filter of
+/// thousands of methods is more than PHPUnit takes ("No tests found").
+fn all_batches(cfg: &Config) -> Vec<(Vec<String>, String)> {
+    const FILES_PER_RUN: usize = 25;
+    let mut by_file: BTreeMap<String, BTreeMap<String, std::collections::BTreeSet<String>>> = BTreeMap::new();
     for c in crate::ledger::scan(cfg, &[]) {
         if c.source == CoverSource::Doctest
             && c.bug.is_none()
             && let Some((class, m)) = c.test.split_once("::")
         {
-            by_class.entry(class.to_string()).or_default().insert(m.to_string());
+            let rel = c
+                .file
+                .strip_prefix(&cfg.backend)
+                .unwrap_or(&c.file)
+                .to_string_lossy()
+                .to_string();
+            let class = class.rsplit('\\').next().unwrap_or(class).to_string();
+            by_file
+                .entry(rel)
+                .or_default()
+                .entry(class)
+                .or_default()
+                .insert(m.to_string());
         }
     }
-    let parts: Vec<String> = by_class
-        .iter()
-        .map(|(c, ms)| format!("{c}::(?:{})", ms.iter().cloned().collect::<Vec<_>>().join("|")))
-        .collect();
-    format!("/(?:{})\\b/", parts.join("|"))
+    let files: Vec<_> = by_file.into_iter().collect();
+    files
+        .chunks(FILES_PER_RUN)
+        .map(|chunk| {
+            let mut by_class: Vec<(String, Vec<String>)> = Vec::new();
+            for (_, classes) in chunk {
+                for (c, ms) in classes {
+                    match by_class.iter_mut().find(|(x, _)| x == c) {
+                        Some((_, v)) => v.extend(ms.iter().cloned()),
+                        None => by_class.push((c.clone(), ms.iter().cloned().collect())),
+                    }
+                }
+            }
+            (
+                chunk.iter().map(|(f, _)| f.clone()).collect(),
+                testwrite::filter_for_many(&by_class),
+            )
+        })
+        .collect()
 }
 
 /// Serves MCP on stdio until stdin closes; tool calls run on `workers` threads, each with its own codemap clients
