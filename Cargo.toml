@@ -1,6 +1,6 @@
 [package]
 name = "doctest"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Keeps a Laravel + Vue project's user guide, system document and PHPUnit tests current, with an AI doing the writing"
 license = "MIT"

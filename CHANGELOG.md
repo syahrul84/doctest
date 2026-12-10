@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
 - `write_test` no longer rolls back camelCase test methods (`test_getAllChecklistItems_route`) whose rows pass: they
   are matched to PHPUnit's printed name ("get all checklist items route").
 - `run_tests` with no filter runs doctest's tests a few files at a time instead of one filter of every method, which
